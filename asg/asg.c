@@ -183,7 +183,7 @@ void asg_add_param(char *key, char *val)
 {
     asg_part *m = asg_current;
 
-    if ((m == NULL) || (val == NULL) || (m->nparams >= 8)) return;
+    if ((m == NULL) || (val == NULL) || (m->nparams >= ASG_MAX_PARAMS)) return;
     m->pkey[m->nparams] = strdup(key);
     m->pval[m->nparams++] = strdup(val);
 }
@@ -759,12 +759,13 @@ int asg_param_length(asg_part *m)
 
 static void asg_text_label(XCWindowData *areastruct, int side, int x, int y, char *name)
 {
-   static int anchors[5] = {
+   static int anchors[6] = {
 	ANCHOR_RIGHT | NOTLEFT | NOTBOTTOM,		/* LEFT */
 	NOTLEFT,					/* UP */
 	NOTBOTTOM,					/* RIGHT */
 	ANCHOR_TOP | NOTLEFT | NOTBOTTOM,		/* DOWN */
-	NORMAL						/* Beside a wire going up */
+	NORMAL,						/* Right of a wire going up */
+	ANCHOR_RIGHT | NOTLEFT				/* Left of the same */
    };
    labelptr lab = asg_symbol_label(areastruct->topinstance->thisobject, LOCAL,
 		x, y, anchors[side], name);
@@ -773,7 +774,8 @@ static void asg_text_label(XCWindowData *areastruct, int side, int x, int y, cha
 
 /* The same, with a "circle" symbol between the pin and the label */
 
-static void asg_pin_label(XCWindowData *areastruct, int side, int x, int y, char *name)
+static void asg_pin_label(XCWindowData *areastruct, int side, int textside,
+	int x, int y, char *name)
 {
    static float angle[4] = {180.0, 270.0, 0.0, 90.0};	/* Clockwise */
    objectptr cobj = NameToObject("circle", NULL, FALSE);
@@ -791,7 +793,7 @@ static void asg_pin_label(XCWindowData *areastruct, int side, int x, int y, char
       end.y = 0;
       ReferencePosition(*newinst, &end, &loc);
    }
-   asg_text_label(areastruct, side, loc.x, loc.y, name);
+   asg_text_label(areastruct, textside, loc.x, loc.y, name);
 }
 
 /* Supply symbol, on a short wire from the pin.  Returns FALSE if the	*/
@@ -799,7 +801,8 @@ static void asg_pin_label(XCWindowData *areastruct, int side, int x, int y, char
 
 #define SUPPLY_WIRE 32
 
-static Boolean asg_draw_supply(XCWindowData *areastruct, asg_pin *t, XPoint *pin)
+static Boolean asg_draw_supply(XCWindowData *areastruct, asg_pin *t, int left,
+	XPoint *pin)
 {
    objectptr sobj;
    objinstptr *newinst;
@@ -817,7 +820,8 @@ static Boolean asg_draw_supply(XCWindowData *areastruct, asg_pin *t, XPoint *pin
    asg_make_polygon(areastruct, 2, x, y);
    NEW_OBJINST(newinst, areastruct->topinstance->thisobject);
    instancedefaults(*newinst, sobj, x[1], y[1]);
-   asg_text_label(areastruct, (t->supply == SUPPLY_HIGH) ? SIDE_UP : 4, x[1], y[1], t->netname);
+   asg_text_label(areastruct, (t->supply == SUPPLY_HIGH) ? SIDE_UP :
+		(left ? 5 : 4), x[1], y[1], t->netname);
    return TRUE;
 }
 
@@ -834,6 +838,91 @@ static void asg_pin_position(objinstptr inst, asg_pin *t, XPoint *p)
 static Boolean asg_net_drawn(asg_net *n)
 {
    return ((n != NULL) && (n->wires != NULL)) ? TRUE : FALSE;
+}
+
+/* Library symbols place their text with parameters named "p_...".  If	*/
+/* the library has a copy of the symbol on its side, then arrange the	*/
+/* text in the same way.						*/
+
+static Boolean asg_turn_text(objinstptr inst)
+{
+    int i;
+    liblistptr spec;
+    objinstptr linst;
+    oparamptr ops, newops;
+
+    if (!strncmp(inst->thisobject->name, "asg_spice::", 11)) return FALSE;
+    for (i = 0; i < xobjs.numlibs; i++)
+	for (spec = xobjs.userlibs[i].instlist; spec != NULL; spec = spec->next) {
+	    linst = spec->thisinst;
+	    if (linst->thisobject != inst->thisobject) continue;
+	    if ((linst->rotation != 90.0) && (linst->rotation != 270.0)) continue;
+	    for (ops = linst->params; ops != NULL; ops = ops->next) {
+		if (strncmp(ops->key, "p_", 2)) continue;
+		newops = copyparameter(ops);
+		newops->next = inst->params;
+		inst->params = newops;
+	    }
+	    return TRUE;
+	}
+    return FALSE;
+}
+
+/* True for a symbol which is not from asg_spice or made by		*/
+/* asg_make_symbol()							*/
+
+int asg_is_library(asg_part *m)
+{
+    return ((strstr(m->type, "::") != NULL) && strncmp(m->type, "::", 2) &&
+		strncmp(m->type, "asg_spice::", 11)) ? TRUE : FALSE;
+}
+
+/* Find how far the text of a symbol goes beyond its box, for symbols	*/
+/* from other libraries than asg_spice.  Returns FALSE if		*/
+/* asg_param_length() should be used.					*/
+
+int asg_text_box(asg_part *m, int *left, int *right, int *down, int *up)
+{
+    objectptr obj;
+    objinstptr inst;
+    int i, x1, x2, y1, y2;
+
+    if (!asg_is_library(m)) return FALSE;
+    if ((obj = NameToObject(m->type, NULL, FALSE)) == NULL) return FALSE;
+    inst = (objinstptr)malloc(sizeof(objinst));
+    instancedefaults(inst, obj, 0, 0);
+    for (i = 0; i < m->nparams; i++)
+	asg_set_instance_param(inst, m->pkey[i], m->pval[i]);
+    if ((m->rot == ROT_90) || (m->rot == ROT_270)) asg_turn_text(inst);
+    calcbboxinst(inst);
+    x1 = inst->bbox.lowerleft.x;
+    y1 = inst->bbox.lowerleft.y;
+    x2 = x1 + inst->bbox.width;
+    y2 = y1 + inst->bbox.height;
+    if (m->mirror) {
+	i = x1;
+	x1 = -x2;
+	x2 = -i;
+    }
+    for (i = 0; i < m->rot; i++) {
+	/* One quarter turn clockwise */
+	int ox1 = x1, ox2 = x2;
+	x1 = y1;
+	x2 = y2;
+	y1 = -ox2;
+	y2 = -ox1;
+    }
+    x1 = (int)floor((double)x1 / ASG_GRID);
+    y1 = (int)floor((double)y1 / ASG_GRID);
+    x2 = (int)ceil((double)x2 / ASG_GRID);
+    y2 = (int)ceil((double)y2 / ASG_GRID);
+    *left = MAX(0, -x1 - m->org_x);
+    *down = MAX(0, -y1 - m->org_y);
+    *right = MAX(0, m->org_x + x2 - m->w);
+    *up = MAX(0, m->org_y + y2 - m->h);
+    while (inst->params != NULL) free_instance_param(inst, inst->params);
+    free(inst);
+    return TRUE;
 }
 
 void asg_draw_module(XCWindowData *areastruct, asg_part *m)
@@ -857,7 +946,8 @@ void asg_draw_module(XCWindowData *areastruct, asg_part *m)
    if (m->mirror) (*newinst)->scale = -(*newinst)->scale;
 
    /* Keep the parameter text upright, and clear of the symbol */
-   if (m->rot != ROT_0) {
+   if ((m->rot != ROT_0) && !(asg_is_library(m) &&
+		((m->rot == ROT_180) || asg_turn_text(*newinst)))) {
       static char *anchor[4] = {"20", "29", "23", "17"};
       static char *angle[4] = {"0", "270", "180", "90"};
       asg_set_instance_param(*newinst, "p_jst", anchor[m->rot]);
@@ -874,8 +964,15 @@ void asg_draw_module(XCWindowData *areastruct, asg_part *m)
 	 /* The router only avoids terminals that it connects to, so	*/
 	 /* anything else is labeled at the pin, inside the part tile */
 	 if (!asg_net_drawn(tl->net)) {
-	    if (asg_draw_supply(areastruct, tl, &pin) == FALSE)
-	       asg_pin_label(areastruct, tl->side, pin.x, pin.y,
+	    /* Library symbols have more text, which may extend below the	*/
+	    /* pin, so the name goes on the other side.			*/
+	    int below = tl->side;
+	    if ((below == SIDE_DOWN) && asg_is_library(m) && (m->rot != ROT_90) &&
+			(m->rot != ROT_270))
+	       below = m->mirror ? SIDE_RIGHT : SIDE_LEFT;
+	    if ((m->rot == ROT_180) && (below != tl->side)) below = SIDE_LEFT;
+	    if (asg_draw_supply(areastruct, tl, (below == SIDE_LEFT), &pin) == FALSE)
+	       asg_pin_label(areastruct, tl->side, below, pin.x, pin.y,
 			tl->net ? tl->net->name : tl->netname);
 	    continue;
 	 }

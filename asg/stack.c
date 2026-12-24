@@ -56,6 +56,7 @@ typedef struct dev_struct {
     asg_part *m;
     int kind;
     asg_pin *top, *bot;		/* Terminals above and below */
+    asg_pin *gate;		/* Gate or base of a transistor */
     int vertical;		/* Part of a current path */
     int sideways;		/* Transistor which lies on its side */
     int gate_up;		/* Direction of the gate, if so */
@@ -91,29 +92,57 @@ static asg_pin *find_pin(asg_part *m, char *pin)
     return NULL;
 }
 
-/* Fill in the kind of device, and which terminals go up and down */
+/* Fill in the kind of device, and which terminals go up and down.  This	*/
+/* is found from the names and positions of the pins of the symbol.	*/
 
 static void classify(dev *d)
 {
-    static struct { char *type; int kind; char *top, *bot; } types[] = {
-	{"MSFET", KIND_N, "D", "S"}, {"NMOS3", KIND_N, "D", "S"},
-	{"PMOS", KIND_P, "S", "D"}, {"PMOS3", KIND_P, "S", "D"},
-	{"NPN", KIND_N, "C", "E"}, {"PNP", KIND_P, "E", "C"},
-	{"RESTR", KIND_TWO, "1", "2"}, {"CAPC", KIND_TWO, "1", "2"},
-	{"INDR", KIND_TWO, "1", "2"}, {"DIODE", KIND_TWO, "P", "M"},
-	{"VAMP", KIND_TWO, "P", "M"}, {"IAMP", KIND_TWO, "P", "M"},
-	{NULL}
-    };
-    int i;
+    asg_pin *t, *high = NULL, *low = NULL;
+    int npins = 0;
 
     d->kind = KIND_OTHER;
-    for (i = 0; types[i].type != NULL; i++)
-	if (!strcmp(types[i].type, d->m->type)) {
-	    d->top = find_pin(d->m, types[i].top);
-	    d->bot = find_pin(d->m, types[i].bot);
-	    if ((d->top != NULL) && (d->bot != NULL)) d->kind = types[i].kind;
-	    return;
-	}
+    for (t = d->m->pins; t != NULL; t = t->next) npins++;
+    if (npins > 4) return;
+
+    if ((d->gate = find_pin(d->m, "G")) != NULL) {
+	high = find_pin(d->m, "D");
+	low = find_pin(d->m, "S");
+    }
+    else if ((d->gate = find_pin(d->m, "B")) != NULL) {
+	high = find_pin(d->m, "C");
+	low = find_pin(d->m, "E");
+    }
+    if ((high != NULL) && (low != NULL)) {
+	d->kind = (high->pin_y > low->pin_y) ? KIND_N : KIND_P;
+	d->top = (d->kind == KIND_N) ? high : low;
+	d->bot = (d->kind == KIND_N) ? low : high;
+	return;
+    }
+    d->gate = NULL;
+
+    /* A two-terminal device has pins directly above and below the	*/
+    /* origin, and may have others to the side.				*/
+    high = low = NULL;
+    for (t = d->m->pins; t != NULL; t = t->next) {
+	if (t->pin_x != 0) continue;
+	if (t->pin_y > 0) high = t;
+	else if (t->pin_y < 0) low = t;
+    }
+    if ((high == NULL) || (low == NULL)) return;
+    d->kind = KIND_TWO;
+    d->top = high;
+    d->bot = low;
+}
+
+/* True if no DC current goes through the device */
+
+static int is_capacitor(dev *d)
+{
+    char *p;
+
+    for (p = d->m->type; *p != 0; p++)
+	if (!strncasecmp(p, "cap", 3)) return TRUE;
+    return FALSE;
 }
 
 #define IS_TRANSISTOR(d) (((d)->kind == KIND_N) || ((d)->kind == KIND_P))
@@ -126,9 +155,7 @@ static int is_gate(asg_pin *t)
 {
     dev *d = devs + t->part->index;
 
-    if (!IS_TRANSISTOR(d) || (t->pin == NULL)) return FALSE;
-    return (!strcmp(d->m->type, "NPN") || !strcmp(d->m->type, "PNP")) ?
-		!strcmp(t->pin, "B") : !strcmp(t->pin, "G");
+    return (IS_TRANSISTOR(d) && (t == d->gate)) ? TRUE : FALSE;
 }
 
 /*----------------------------------------------------------------------*/
@@ -182,7 +209,8 @@ static void add_margins(dev *d)
     int left = 0, right = 0, up = 0, down = 0, len;
     int i, wires[4];
 
-    if (d->kind != KIND_OTHER) {
+    if (asg_text_box(m, &left, &right, &down, &up));
+    else if (d->kind != KIND_OTHER) {
 	len = PARAM_WIDTH(asg_param_length(m));
 	if ((m->rot == ROT_90) || (m->rot == ROT_270)) {
 	    /* Text is on the side away from the gate */
@@ -446,6 +474,10 @@ static void swap_ends(dev *d)
     d->top = d->bot;
     d->bot = t;
     asg_rotate(d->m, ROT_180);
+
+    /* Flip rather than turn a library symbol, to keep its text on the	*/
+    /* same side.							*/
+    if (asg_is_library(d->m)) mirror(d->m);
 }
 
 /* Decide which devices are part of a current path.  Two-terminal	*/
@@ -470,7 +502,7 @@ static void find_vertical(void)
 	changed = FALSE;
 	for (d = devs; d < devs + ndevs; d++) {
 	    if ((d->kind != KIND_TWO) || d->vertical) continue;
-	    if (!strcmp(d->m->type, "CAPC") || (d->top->net == d->bot->net)) continue;
+	    if (is_capacitor(d) || (d->top->net == d->bot->net)) continue;
 	    count_paths(d->top->net, &ta, &tb);
 	    count_paths(d->bot->net, &ba, &bb);
 	    if ((ta && !tb && !ba) || (bb && !ba && !tb)) d->vertical = TRUE;
@@ -555,7 +587,7 @@ static void place_shunts(void)
 	}
 	if (beside >= 0)
 	    d->row = beside;
-	else if ((next >= 0) && !strcmp(d->m->type, "CAPC"))
+	else if ((next >= 0) && is_capacitor(d))
 	    d->row = MAX(0, grounded ? next - 1 : next + 1);
     }
 }

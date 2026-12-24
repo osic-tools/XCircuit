@@ -262,6 +262,7 @@ extern int lookdirectory(char *, int);
 
 #ifdef ASG
 extern void importspice(void);
+extern Boolean importspicefile(char *);
 #endif
 
 extern char *ridnewline(char *);

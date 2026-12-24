@@ -11,6 +11,7 @@
 #include <pwd.h>
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -1219,7 +1220,7 @@ void cleanupaliases(short mode)
 FILE *libopen(char *libname, short mode, char *name_return, int nchars)
 {
    FILE *file = NULL;
-   char inname[150], expname[150], *sptr, *cptr, *iptr;
+   char inname[1024], expname[150], *sptr, *cptr, *iptr;
    int slen;
    char *suffix = (mode == FONTENCODING) ? ".xfe" : ".lps";
 
@@ -1235,19 +1236,26 @@ FILE *libopen(char *libname, short mode, char *name_return, int nchars)
 	 iptr = inname;
       }
       else {
-	 strcpy(inname, sptr);
 	 cptr = strchr(sptr, ':');
 	 slen = (cptr == NULL) ? strlen(sptr) : (int)(cptr - sptr);
+
+	 /* Ignore a directory which is too long, leaving room for the	*/
+	 /* filename and suffix.					*/
+	 if (slen < sizeof(inname) - sizeof(expname) - 8) {
+	    strncpy(inname, sptr, slen);
+	    iptr = inname + slen;
+	 }
+	 else
+	    iptr = inname;
 	 sptr += (slen + ((cptr == NULL) ? 0 : 1));
-	 iptr = inname + slen;
-	 if (*(iptr - 1) != '/') strcpy(iptr++, "/");
+	 if ((iptr > inname) && (*(iptr - 1) != '/')) *iptr++ = '/';
 	 strcpy(iptr, expname);
       }
 
       /* Try to open the filename with a suffix if it doesn't have one */
 
       if (strrchr(iptr, '.') == NULL) {
-	 strncat(inname, suffix, 149);
+	 strcat(inname, suffix);
          file = fopen(inname, "r");
       }
 
@@ -1272,10 +1280,10 @@ FILE *libopen(char *libname, short mode, char *name_return, int nchars)
       char *tmp_s = getenv((const char *)"XCIRCUIT_LIB_DIR");
 
       if (tmp_s != NULL) {
-	 sprintf(inname, "%s/%s", tmp_s, expname);
+	 snprintf(inname, sizeof(inname), "%s/%s", tmp_s, expname);
       	 file = fopen(inname, "r");
       	 if (file == NULL) {
-	    sprintf(inname, "%s/%s%s", tmp_s, expname, suffix);
+	    snprintf(inname, sizeof(inname), "%s/%s%s", tmp_s, expname, suffix);
 	    file = fopen(inname, "r");
 	 }
       }
@@ -1283,16 +1291,19 @@ FILE *libopen(char *libname, short mode, char *name_return, int nchars)
       /* last resort:  hard-coded directory BUILTINS_DIR */
 
       if (file == NULL) {
-	 sprintf(inname, "%s/%s", BUILTINS_DIR, expname);
+	 snprintf(inname, sizeof(inname), "%s/%s", BUILTINS_DIR, expname);
       	 file = fopen(inname, "r");
       	 if (file == NULL) {
-	    sprintf(inname, "%s/%s%s", BUILTINS_DIR, expname, suffix);
+	    snprintf(inname, sizeof(inname), "%s/%s%s", BUILTINS_DIR, expname, suffix);
 	    file = fopen(inname, "r");
 	 }
       }
    }
    
-   if (name_return) strncpy(name_return, inname, nchars);
+   if (name_return) {
+      strncpy(name_return, inname, nchars);
+      name_return[nchars - 1] = '\0';
+   }
    return file;
 }
 
@@ -1964,33 +1975,56 @@ void skiptocomment(char *temp, int length, FILE *ps)
 
 #ifdef ASG
 
-void importspice()
+/* The filename may have any length, unlike those which are passed in	*/
+/* _STR and _STR2.							*/
+
+Boolean importspicefile(char *filename)
 {
-   char inname[250];
+   char *inname;
+   int nchars;
    FILE *spcfile;
 
    if (eventmode == CATALOG_MODE) {
       Wprintf("Cannot import a netlist while in the library window.");
-      return;
+      return False;
    }
 
-   if (!nextfilename()) {
-      xc_tilde_expand(_STR, 149);
-      sscanf(_STR, "%149s", inname);
-      spcfile = fopen(inname, "r");
-      if (spcfile != NULL) {
-         ReadSpice(spcfile);
-         fclose(spcfile);
-      }
-      else {
-         Wprintf("Error:  Spice file not found.");
-	 return;
-      }
-   }
-   else {
+   /* Remove space around the name, and leave room to expand it */
+
+   while (isspace(*filename)) filename++;
+   nchars = strlen(filename) + 1024;
+   inname = (char *)malloc(nchars + 1);
+   strcpy(inname, filename);
+   inname[nchars] = '\0';
+   while ((*inname != '\0') && isspace(inname[strlen(inname) - 1]))
+      inname[strlen(inname) - 1] = '\0';
+
+   if (*inname == '\0') {
       Wprintf("Error:  No spice file to read.");
-      return;
+      free(inname);
+      return False;
    }
+   xc_tilde_expand(inname, nchars);
+   while (xc_variable_expand(inname, nchars));
+
+   spcfile = fopen(inname, "r");
+   if (spcfile == NULL) {
+      Fprintf(stderr, "Cannot open \"%s\":  %s\n", inname, strerror(errno));
+      Wprintf("Error:  Spice file not found.");
+      free(inname);
+      return False;
+   }
+   ReadSpice(spcfile);
+   fclose(spcfile);
+   free(inname);
+   return True;
+}
+
+/* Get the filename from the popup prompt */
+
+void importspice()
+{
+   importspicefile(_STR2);
 }
 
 #endif

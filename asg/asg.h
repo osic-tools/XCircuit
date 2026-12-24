@@ -61,6 +61,14 @@ enum { ROT_0 = 0, ROT_90, ROT_180, ROT_270 };
 
 enum { SUPPLY_NONE = 0, SUPPLY_LOW, SUPPLY_HIGH };
 
+/* Types of symbols in a library */
+
+enum { ASG_NONE = 0, ASG_NMOS, ASG_PMOS, ASG_BIPOLAR, ASG_OTHER };
+
+/* Most parameters for one device */
+
+#define ASG_MAX_PARAMS 24
+
 typedef struct {
     int x1, y1, x2, y2;		/* Always x1 <= x2 and y1 <= y2 */
 } asg_seg;
@@ -88,7 +96,7 @@ struct asg_part_s {
     int left, right, down, up;	/* Space included in the box for text */
     asg_pin *pins;
     int nparams;		/* xcircuit parameters to set */
-    char *pkey[8], *pval[8];
+    char *pkey[ASG_MAX_PARAMS], *pval[ASG_MAX_PARAMS];
     asg_part *next;
 };
 
@@ -127,6 +135,8 @@ extern void asg_add_param(char *, char *);
 extern int asg_net_size(asg_net *);
 extern void asg_rotate(asg_part *, int);
 extern int asg_param_length(asg_part *);
+extern int asg_is_library(asg_part *);
+extern int asg_text_box(asg_part *, int *, int *, int *, int *);
 extern int asg_supply_net(char *);
 extern int asg_bulk_supply(char *, int);
 
@@ -141,6 +151,13 @@ extern int asg_new_page(int, int);
 extern void asg_goto_page(int);
 extern void asg_route_page(void);
 extern void asg_finish_subckt(char *, int, char **);
+
+/* symbol.c */
+
+extern void asg_open_library(void);
+extern void asg_close_library(void);
+extern int asg_library_type(char *, int);
+extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
 
 /* stack.c and maze.c */
 

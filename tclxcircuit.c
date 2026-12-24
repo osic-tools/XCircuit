@@ -7519,9 +7519,8 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 
 	       }
 
-	       sprintf(_STR2, Tcl_GetString(objv[3 + nidx]));
 	       if (savepage != pageno) newpage(pageno);
-	       importspice();
+	       importspicefile(Tcl_GetString(objv[3 + nidx]));
 	       if (savepage != pageno) newpage(savepage);
 #else
 	       Tcl_SetResult(interp, "ASG not compiled in;  "

@@ -37,6 +37,10 @@ extern void asg_add_device(char *, char *);
 extern void asg_add_pin(char *, char *);
 extern void asg_add_pin_number(int, char *);
 extern void asg_add_param(char *, char *);
+extern void asg_open_library(void);
+extern void asg_close_library(void);
+extern int asg_library_type(char *, int);
+extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
 
 /* Parameters:  device index is the name without its leading letter;	*/
 /* "36.1fF" is split into value "36.1" and units "f".			*/
@@ -92,24 +96,29 @@ static int is_symmetric(char *model)
     return 1;
 }
 
+extern int asg_bulk_supply(char *, int);
+
+/* Netlists from a layout have the source and drain in any order.  If	*/
+/* one of them is the supply, then it is the source.			*/
+
+static void fix_source(int ptype, node_t *nodes, char *model)
+{
+    node_t drain = nodes[0];
+
+    if (asg_bulk_supply(node(drain), ptype) &&
+		!asg_bulk_supply(node(nodes[2]), ptype) && is_symmetric(model)) {
+	nodes[0] = nodes[2];
+	nodes[2] = drain;
+    }
+}
+
 /* Add a MOSFET.  The bulk pin is only drawn if it is not connected to	*/
 /* the supply that is usual for the type of device.			*/
 
-extern int asg_bulk_supply(char *, int);
-
-static void add_mosfet(char *name, int ptype, node_t *nodes, char *model)
+static void add_mosfet(char *name, int ptype, node_t *nodes)
 {
     char *bulk = node(nodes[3]);
     char *drain = node(nodes[0]), *source = node(nodes[2]);
-
-    /* Netlists from a layout have the source and drain in any order.	*/
-    /* If one of them is the supply, then it is the source.		*/
-
-    if (asg_bulk_supply(drain, ptype) && !asg_bulk_supply(source, ptype) &&
-		is_symmetric(model)) {
-	drain = source;
-	source = node(nodes[0]);
-    }
 
     if (asg_bulk_supply(bulk, ptype)) {
 	asg_add_device(name, ptype ? "PMOS3" : "NMOS3");
@@ -153,6 +162,14 @@ static pdkmap_t pdkmap[] = {
     {"rsil",  "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
     {NULL}
 };
+
+/* Devices which have a symbol in a library.  See asg/symbol.c.  The	*/
+/* tables here are only used if there is none.				*/
+
+static pdkmap_t library_nmos = {NULL, "MSFET", 'm', 4};
+static pdkmap_t library_pmos = {NULL, "PMOS", 'm', 4};
+static pdkmap_t library_bipolar = {NULL, "NPN", 'q', 3};
+static pdkmap_t library_other = {NULL, NULL, 'x', 2};
 
 /* Known PDK prefixes, so that a user's own "my_nmos_switch" is not matched */
 
@@ -202,7 +219,15 @@ static pdkmap_t *find_pdk_device(x_t *xp)
 		break;
 	}
     }
-    else if ((xp->xp != NULL) && !is_empty(xp->xp)) return NULL;
+    else {
+	if ((xp->xp != NULL) && !is_empty(xp->xp)) return NULL;
+	switch (asg_library_type(sub, xp->nn)) {
+	    case 1: return &library_nmos;
+	    case 2: return &library_pmos;
+	    case 3: return &library_bipolar;
+	    case 4: return &library_other;
+	}
+    }
     for (pre = pdkprefix; *pre != NULL; pre++)
 	if (!strncmp(sub, *pre, strlen(*pre))) base = sub + strlen(*pre);
     if (base == NULL)
@@ -252,13 +277,58 @@ static void add_mult(double mult, card_t *cp)
     asg_add_param("mult", text);
 }
 
+/* Use a library symbol for a device, if there is one */
+
+#define MAX_LIB_KEYS 32
+
+static int add_library_device(char *name, char *model, int nn, node_t *nodes,
+	card_t *card, double mult)
+{
+    char **names, *keys[MAX_LIB_KEYS], *values[MAX_LIB_KEYS], total[32];
+    card_t *cp;
+    int i, n = 0, result;
+
+    /* The names given to D and Q cards by read_deck() */
+    if (!strncmp(name, "x~", 2)) name += 2;
+
+    /* The total multiplier of devices in parallel replaces its own */
+    if (mult > 0.0) {
+	snprintf(total, sizeof(total), "%g", mult);
+	keys[n] = "m";
+	values[n++] = total;
+    }
+    for (cp = card; (cp != NULL) && (n < MAX_LIB_KEYS); cp = cp->next) {
+	if ((cp->str == NULL) || (cp->val == NULL)) continue;
+	if (!strcmp(cp->str, "mult") || !strcmp(cp->str, "par") ||
+			((mult > 0.0) && !strcmp(cp->str, "m")))
+	    continue;
+	keys[n] = cp->str;
+	values[n++] = cp->val;
+    }
+    names = (char **)malloc((nn + 1) * sizeof(char *));
+    for (i = 0; i < nn; i++) names[i] = node(nodes[i]);
+    result = asg_add_library_device(name, model, nn, names, n, keys, values);
+    free(names);
+    return result;
+}
+
 /* Passive devices of a PDK */
+
+static void add_call(x_t *, double, int);
 
 static void add_pdk_passive(x_t *xp, pdkmap_t *pm)
 {
     char *name = xp->deck->card->str, *w, *l, size[128];
     card_t *card = xp->deck->card;
 
+    if (add_library_device(name, call_model(xp, 2), xp->nn, xp->nodes, card,
+		get_mult(card))) return;
+
+    /* A library symbol which cannot show all of the parameters */
+    if (pm->symbol == NULL) {
+	add_call(xp, get_mult(card), 0);
+	return;
+    }
     asg_add_device(name, pm->symbol);
     asg_add_pin(pm->pins[0], node(xp->nodes[0]));
     asg_add_pin(pm->pins[1], node(xp->nodes[1]));
@@ -289,7 +359,8 @@ typedef struct {
     char *name;
     char *symbol;		/* NULL for a MOSFET */
     int ptype;
-    int nn;			/* Number of nodes, 4 or 3 */
+    int nn;			/* Number of nodes used, 4 or 3 */
+    int nall;			/* Number of nodes in the netlist */
     node_t *nodes;
     char *model;
     card_t *card;		/* Where to look for parameters */
@@ -324,7 +395,9 @@ static int is_parallel(tran_t *a, tran_t *b)
 	if ((a->nn != 4) || !is_symmetric(a->model) || (a->nodes[0] != b->nodes[2]) ||
 		(a->nodes[2] != b->nodes[0])) return 0;
     }
-    if ((a->nn == 4) && (a->nodes[3] != b->nodes[3])) return 0;
+    if (a->nall != b->nall) return 0;
+    for (i = 3; i < a->nall; i++)
+	if (a->nodes[i] != b->nodes[i]) return 0;
     if ((a->mult == 0.0) || (b->mult == 0.0)) return 0;
     if (strcmp(a->model, b->model)) return 0;
     for (i = 0; tranparams[i] != NULL; i++)
@@ -371,8 +444,14 @@ static void add_transistor(tran_t *tr)
     char *name = strdup(tr->name);
 
     if (tr->strip) name[base_length(name)] = 0;
+    if (tr->nn == 4) fix_source(tr->ptype, tr->nodes, tr->model);
+    if (add_library_device(name, tr->model, tr->nall, tr->nodes, tr->card,
+		tr->mult)) {
+	free(name);
+	return;
+    }
     if (tr->nn == 4)
-	add_mosfet(name, tr->ptype, tr->nodes, tr->model);
+	add_mosfet(name, tr->ptype, tr->nodes);
     else {
 	asg_add_device(name, tr->symbol);
 	asg_add_pin("C", node(tr->nodes[0]));
@@ -583,7 +662,7 @@ static void add_devices(subckt_t *ckt)
 	 tr = tran + n++;
 	 tr->name = ckt->m[j].deck->card->str;
 	 tr->ptype = (ckt->m[j].type == 'p');
-	 tr->nn = 4;
+	 tr->nn = tr->nall = 4;
 	 tr->nodes = ckt->m[j].nodes;
 	 tr->model = ckt->m[j].rest->str;
 	 tr->card = ckt->m[j].rest;
@@ -597,6 +676,7 @@ static void add_devices(subckt_t *ckt)
 	 tr->symbol = pm->symbol;
 	 tr->ptype = !strcmp(pm->symbol, "PMOS");
 	 tr->nn = pm->nodes;
+	 tr->nall = ckt->x[j].nn;
 	 tr->nodes = ckt->x[j].nodes;
 	 tr->model = call_model(&ckt->x[j], tr->nn);
 	 tr->card = ckt->x[j].deck->card;
@@ -610,6 +690,9 @@ static void add_devices(subckt_t *ckt)
 
       /* Loop through circuit capacitor devices */
       for(j = 0; j < ckt->nc; j++) {
+	 if (add_library_device(ckt->c[j].deck->card->str,
+			ckt->c[j].rest->str, 2, ckt->c[j].nodes, ckt->c[j].rest,
+			get_mult(ckt->c[j].rest))) continue;
 	 asg_add_device(ckt->c[j].deck->card->str, "CAPC");
 	 asg_add_pin("1", node(ckt->c[j].nodes[0]));
 	 asg_add_pin("2", node(ckt->c[j].nodes[1]));
@@ -621,6 +704,9 @@ static void add_devices(subckt_t *ckt)
       /* Loop through circuit resistor devices */
       for (j = 0; j < ckt->nr; j++)
       {
+	 if (add_library_device(ckt->r[j].deck->card->str,
+			ckt->r[j].rest->str, 2, ckt->r[j].nodes, ckt->r[j].rest,
+			get_mult(ckt->r[j].rest))) continue;
 	 asg_add_device(ckt->r[j].deck->card->str, "RESTR");
 	 asg_add_pin("1", node(ckt->r[j].nodes[0]));
 	 asg_add_pin("2", node(ckt->r[j].nodes[1]));
@@ -748,6 +834,7 @@ void generate_asg(spice_t *spice)
     int i, j, n, startpage, most = 0;
     subckt_t **cktpp2;
 
+    asg_open_library();
     startpage = asg_new_page(1, -1);
     subckts = spice_list_subckt(spice->ckt);
     link_calls(spice->ckt, &subckts);
@@ -784,6 +871,7 @@ void generate_asg(spice_t *spice)
     else if (last == NULL)
 	fprintf(stderr, "No devices found in the SPICE file.\n");
     free_cells();
+    asg_close_library();
 }
 
 /*--------------------------------------------------------------*/
