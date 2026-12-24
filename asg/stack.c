@@ -32,6 +32,7 @@
 #define MAX_PASSES 8		/* Limit on column ordering */
 #define MAX_BRIDGES 4		/* Limit on rows added for parts across a pair */
 #define NAMED_GATES 5		/* Nets with more gates than this are not wired */
+#define NAMED_PINS 10		/* The same, for pins of boxes and logic gates */
 
 /* Approximate sizes of text and supply symbols, in grid units */
 
@@ -78,8 +79,11 @@ typedef struct {
     int x, width;
 } column;
 
+/* Parts placed by signal flow are at the end of the list, and not	*/
+/* counted in "ndevs".							*/
+
 static dev *devs;
-static int ndevs;
+static int ndevs, nall;
 
 /*----------------------------------------------------------------------*/
 
@@ -102,7 +106,7 @@ static void classify(dev *d)
 
     d->kind = KIND_OTHER;
     for (t = d->m->pins; t != NULL; t = t->next) npins++;
-    if (npins > 4) return;
+    if ((npins > 4) || !strncmp(d->m->type, "::", 2)) return;	/* Box */
 
     if ((d->gate = find_pin(d->m, "G")) != NULL) {
 	high = find_pin(d->m, "D");
@@ -1186,6 +1190,7 @@ static void fold_placement(void)
     int width, height, banks, bank;
 
     for (m = asg_parts; m != NULL; m = m->next) {
+	if (m->flow) continue;
 	x1 = MIN(x1, m->x + m->org_x);
 	x2 = MAX(x2, m->x + m->org_x);
 	y1 = MIN(y1, m->y);
@@ -1198,6 +1203,7 @@ static void fold_placement(void)
     for (banks = 1; width > FOLD_ASPECT * height * banks * banks; banks++);
     width = (width + banks - 1) / banks;
     for (m = asg_parts; m != NULL; m = m->next) {
+	if (m->flow) continue;
 	bank = (m->x + m->org_x - x1) / width;
 	m->x -= bank * width;
 	m->y -= bank * height;
@@ -1240,6 +1246,57 @@ static int fit_coordinates(void)
 /* split up, which changes the space needed for labels.			*/
 /*----------------------------------------------------------------------*/
 
+/*----------------------------------------------------------------------*/
+/* Take the pins of parts which are placed by signal flow off of all	*/
+/* nets, so that the rest can be placed as if those did not exist, and	*/
+/* put them back afterward.						*/
+/*----------------------------------------------------------------------*/
+
+static asg_pin **hidden_pins = NULL;
+
+static void hide_flow_pins(void)
+{
+    asg_net *n;
+    asg_pin *t, *next, **keep, **hide;
+    int i = 0;
+
+    if (ndevs == nall) return;
+    for (n = asg_nets; n != NULL; n = n->next) i++;
+    hidden_pins = (asg_pin **)calloc(i + 1, sizeof(asg_pin *));
+    for (i = 0, n = asg_nets; n != NULL; n = n->next, i++) {
+	t = n->pins;
+	keep = &n->pins;
+	hide = &hidden_pins[i];
+	for (; t != NULL; t = next) {
+	    next = t->netnext;
+	    if (t->part->flow) {
+		*hide = t;
+		hide = &t->netnext;
+	    }
+	    else {
+		*keep = t;
+		keep = &t->netnext;
+	    }
+	}
+	*keep = *hide = NULL;
+    }
+}
+
+static void restore_flow_pins(void)
+{
+    asg_net *n;
+    asg_pin **last;
+    int i;
+
+    if (hidden_pins == NULL) return;
+    for (i = 0, n = asg_nets; n != NULL; n = n->next, i++) {
+	for (last = &n->pins; *last != NULL; last = &(*last)->netnext);
+	*last = hidden_pins[i];
+    }
+    free(hidden_pins);
+    hidden_pins = NULL;
+}
+
 static column *columns = NULL;
 static int *column_order = NULL;
 static int ncolumns;
@@ -1250,25 +1307,49 @@ void asg_place(void)
     asg_net *n;
     asg_pin *t;
     dev *d, *e;
-    int gates, others, width;
+    dev tmp;
+    int gates, others, boxed, width, i;
 
-    ndevs = 0;
-    for (m = asg_parts; m != NULL; m = m->next) ndevs++;
-    devs = (dev *)calloc(ndevs, sizeof(dev));
+    nall = 0;
+    for (m = asg_parts; m != NULL; m = m->next) nall++;
+    devs = (dev *)calloc(nall, sizeof(dev));
+    others = 0;
     for (d = devs, m = asg_parts; m != NULL; m = m->next, d++) {
 	d->m = m;
-	m->index = d - devs;
 	classify(d);
+	m->flow = (d->kind == KIND_OTHER) ? TRUE : FALSE;
+	if (!m->flow) others++;
     }
+
+    /* If this is a logic circuit, then only the transistors and	*/
+    /* two-terminal devices are placed here.				*/
+
+    ndevs = nall;
+    if (asg_flow_page(others)) {
+	for (ndevs = 0, i = 0; i < nall; i++) {
+	    if (devs[i].m->flow) continue;
+	    tmp = devs[i];
+	    devs[i] = devs[ndevs];
+	    devs[ndevs++] = tmp;
+	}
+    }
+    for (d = devs; d < devs + nall; d++) d->m->index = d - devs;
 
     /* Nets that go to many gates are clearer by name than as wires */
     for (n = asg_nets; n != NULL; n = n->next) {
-	gates = others = 0;
-	for (t = n->pins; t != NULL; t = t->netnext)
-	    if (is_gate(t)) gates++;
+	gates = others = boxed = 0;
+	for (t = n->pins; t != NULL; t = t->netnext) {
+	    if (is_gate(t) || (t->part->flow && (t->side != SIDE_RIGHT))) gates++;
 	    else others++;
-	if ((gates > NAMED_GATES) && (others < gates)) n->pins = NULL;
+	    if (devs[t->part->index].kind == KIND_OTHER) boxed++;
+	}
+	if (((gates > NAMED_GATES) && (others < gates)) || (boxed > NAMED_PINS))
+	    n->pins = NULL;
     }
+
+    asg_flow_place();
+    if (ndevs == 0) return;
+    hide_flow_pins();
 
     find_sideways();
     find_vertical();
@@ -1296,6 +1377,7 @@ void asg_place(void)
 
     order_columns(columns, column_order, ncolumns);
     face_devices(columns);
+    restore_flow_pins();
 }
 
 /* Returns FALSE if the parts do not fit on a page */
@@ -1305,9 +1387,9 @@ int asg_space(void)
     dev *d;
     asg_part *m;
     asg_pin *t;
-    int flip, right, up;
+    int flip, right, up, top;
 
-    for (d = devs; d < devs + ndevs; d++) {
+    for (d = devs; d < devs + nall; d++) {
 	m = d->m;
 	/* Margins are worked out for the direction before mirroring */
 	flip = (m->rot == ROT_0) ? m->mirror : FALSE;
@@ -1331,13 +1413,22 @@ int asg_space(void)
 	add_margins(d);
 	if (flip) mirror(m);
     }
-    pack_columns(columns, column_order, ncolumns);
+    top = 0;
+    if (ndevs > 0) {
+	hide_flow_pins();
+	pack_columns(columns, column_order, ncolumns);
+	restore_flow_pins();
 
-    for (d = devs; d < devs + ndevs; d++) {
-	d->m->x = columns[d->col].x - d->m->org_x;
-	d->m->y = ROW_Y(d) - d->m->org_y;
+	for (d = devs; d < devs + ndevs; d++) {
+	    d->m->x = columns[d->col].x - d->m->org_x;
+	    d->m->y = ROW_Y(d) - d->m->org_y;
+	}
+	fold_placement();
+	top = -100000;
+	for (d = devs; d < devs + ndevs; d++)
+	    top = MAX(top, d->m->y + d->m->h + FOLD_GAP);
     }
-    fold_placement();
+    asg_flow_space(top);
     return fit_coordinates();
 }
 
@@ -1345,9 +1436,12 @@ void asg_place_done(void)
 {
     if (links != NULL) free(links);
     links = NULL;
-    free(column_order);
-    free(columns);
+    if (column_order != NULL) free(column_order);
+    if (columns != NULL) free(columns);
+    column_order = NULL;
+    columns = NULL;
     free(devs);
+    asg_flow_done();
 }
 
 #endif /* ASG */

@@ -108,7 +108,7 @@ am__v_AR_1 =
 libasg_a_AR = $(AR) $(ARFLAGS)
 libasg_a_LIBADD =
 am_libasg_a_OBJECTS = asg.$(OBJEXT) symbol.$(OBJEXT) stack.$(OBJEXT) \
-	maze.$(OBJEXT)
+	flow.$(OBJEXT) maze.$(OBJEXT)
 libasg_a_OBJECTS = $(am_libasg_a_OBJECTS)
 AM_V_P = $(am__v_P_$(V))
 am__v_P_ = $(am__v_P_$(AM_DEFAULT_VERBOSITY))
@@ -360,7 +360,7 @@ AM_CFLAGS = -O2
 # Requirements for ASG library
 noinst_LIBRARIES = libasg.a
 libasg_a_SOURCES = \
-   asg.c symbol.c stack.c maze.c
+   asg.c symbol.c stack.c flow.c maze.c
 
 all: all-recursive
 

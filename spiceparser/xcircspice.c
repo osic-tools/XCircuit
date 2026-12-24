@@ -41,6 +41,7 @@ extern void asg_open_library(void);
 extern void asg_close_library(void);
 extern int asg_library_type(char *, int);
 extern int asg_library_multiplies(char *, int);
+extern int asg_library_direction(char *, int, int);
 extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
 extern int asg_add_generic_device(char *, int, char *, int, char **, int, char **,
 	char **);
@@ -464,10 +465,13 @@ typedef struct cell_st {
     char *symbol;		/* Name of the xcircuit object */
     int npins;
     char **pins;
+    char *dirs;			/* Direction of each pin;  see below */
     struct cell_st *next;
 } cell_t;
 
-extern char *asg_make_symbol(char *, int, char **);
+extern char *asg_make_symbol(char *, int, char **, char *);
+extern void asg_forget_symbols(void);
+extern int asg_supply_net(char *);
 extern char *asg_find_symbol(char *);
 extern int asg_new_page(int, int);
 extern void asg_goto_page(int);
@@ -498,6 +502,7 @@ static cell_t *new_cell(subckt_t *ckt, char *name, int npins, node_t *pins)
     cp->name = strdup(name);
     cp->npins = npins;
     cp->pins = (char **)malloc((npins + 1) * sizeof(char *));
+    cp->dirs = (char *)calloc(npins + 1, sizeof(char));
     for (i = 0; i < npins; i++) {
 	sprintf(number, "%d", i + 1);
 	cp->pins[i] = strdup((pins != NULL) ? node(pins[i]) : number);
@@ -516,6 +521,7 @@ static void free_cells(void)
 	cells = cp->next;
 	for (i = 0; i < cp->npins; i++) free(cp->pins[i]);
 	free(cp->pins);
+	free(cp->dirs);
 	free(cp->name);
 	free(cp);
     }
@@ -611,7 +617,7 @@ static void add_call(x_t *xp, double mult, int strip)
 	}
 	if (cp == NULL) {
 	    cp = new_cell(NULL, sub, xp->nn, NULL);
-	    cp->symbol = asg_make_symbol(sub, cp->npins, cp->pins);
+	    cp->symbol = asg_make_symbol(sub, cp->npins, cp->pins, NULL);
 	}
     }
     if (cp->npins != xp->nn)
@@ -810,6 +816,264 @@ static void add_devices(subckt_t *ckt)
 }
 
 /*--------------------------------------------------------------*/
+/* Directions of the pins of a subcircuit.  Some netlists have	*/
+/* these in comments:  "*.PININFO in:I out:O" is from CDL, and	*/
+/* "*.ipin in" and "*.opin out" are from xschem.		*/
+/*--------------------------------------------------------------*/
+
+typedef struct declared_st {
+    char *cell, *pin;
+    char dir;
+    struct declared_st *next;
+} declared_t;
+
+static declared_t *declared = NULL;
+
+static void free_declared(void)
+{
+    declared_t *dp;
+
+    while ((dp = declared) != NULL) {
+	declared = dp->next;
+	free(dp->cell);
+	free(dp->pin);
+	free(dp);
+    }
+}
+
+static void declare_pin(char *cell, char *pin, int len, char dir)
+{
+    declared_t *dp = (declared_t *)calloc(1, sizeof(declared_t));
+
+    dp->cell = strdup(cell);
+    dp->pin = (char *)malloc(len + 1);
+    strncpy(dp->pin, pin, len);
+    dp->pin[len] = 0;
+    dp->dir = dir;
+    dp->next = declared;
+    declared = dp;
+}
+
+/* Read directions from one line of the file.  "cell" keeps the name of	*/
+/* the current subcircuit, and "more" is set if the line is a list which */
+/* may continue on the next one.  Anything that is not a plain input or	*/
+/* output is left out, as "inout" pins are often used for all of them.	*/
+
+static void read_directions(char *line, char *cell, int size, int *more)
+{
+    char *p = line, *q, *colon;
+    int list = 0, comment = 0;
+
+    while (isspace(*p)) p++;
+    for (; *p == '*'; p++) comment = 1;
+    if (!strncasecmp(p, ".subckt", 7) && isspace(p[7])) {
+	for (p += 7; isspace(*p); p++);
+	for (q = p; (*q != 0) && !isspace(*q) && (q - p < size - 1); q++);
+	strncpy(cell, p, q - p);
+	cell[q - p] = 0;
+	*more = 0;
+	return;
+    }
+    if (!comment) {
+	*more = 0;
+	return;
+    }
+    if (*more && (*p == '+')) {
+	p++;
+	list = 1;
+    }
+    else if (!strncasecmp(p, ".pininfo", 8)) {
+	p += 8;
+	list = 1;
+    }
+    *more = list;
+    if (list) {
+	while (*p != 0) {
+	    while (isspace(*p)) p++;
+	    for (q = p, colon = NULL; (*q != 0) && !isspace(*q); q++)
+		if (*q == ':') colon = q;
+	    if (colon != NULL) {
+		if (toupper(colon[1]) == 'I') declare_pin(cell, p, colon - p, 'i');
+		else if (toupper(colon[1]) == 'O') declare_pin(cell, p, colon - p, 'o');
+	    }
+	    p = q;
+	}
+    }
+    else if (!strncasecmp(p, ".ipin", 5) || !strncasecmp(p, ".opin", 5)) {
+	char dir = tolower(p[1]);
+
+	for (p += 5; isspace(*p); p++);
+	for (q = p; (*q != 0) && !isspace(*q); q++);
+	if (q > p) declare_pin(cell, p, q - p, dir);
+    }
+}
+
+/* What a pin connects to inside of the subcircuit */
+
+typedef struct {
+    int in, out;		/* Of a gate or another subcircuit */
+    int gate;			/* Gates or bases of transistors */
+    int nchan, pchan;		/* Other ends of transistors */
+    int diode;			/* Gate and drain of the same transistor */
+    int pass;			/* One end of a transmission gate */
+    int nbulk, pbulk;
+    int apart;			/* Other ends with a separate bulk */
+    int through;		/* Transistors between this and another pin */
+} uses_t;
+
+static void use_transistor(uses_t *u, node_t net, node_t *nodes, int ptype)
+{
+    if (nodes[1] == net) u->gate++;
+    if ((nodes[0] == net) || (nodes[2] == net)) {
+	if (ptype) u->pchan++;
+	else u->nchan++;
+	if ((nodes[1] == net) && (nodes[0] != nodes[2])) u->diode++;
+    }
+}
+
+/* Get the nodes of transistor number "j" of a circuit, in the order	*/
+/* drain, gate, source, and bulk if there is one.  Returns the type, or	*/
+/* ASG_NONE for something else.						*/
+
+static int get_transistor(subckt_t *ckt, int j, node_t **nodes, int *nn)
+{
+    int type;
+
+    if (j < ckt->nm) {
+	*nodes = ckt->m[j].nodes;
+	*nn = 4;
+	return (ckt->m[j].type == 'p') ? ASG_PMOS : ASG_NMOS;
+    }
+    j -= ckt->nm;
+    type = device_type(&ckt->x[j]);
+    if (type == ASG_OTHER) return ASG_NONE;
+    *nodes = ckt->x[j].nodes;
+    *nn = ((type == ASG_NPN) || (type == ASG_PNP)) ? 3 : 4;
+    return (ckt->x[j].nn < *nn) ? ASG_NONE : type;
+}
+
+/* True for a pin of the subcircuit that is not a supply */
+
+static int is_signal_pin(subckt_t *ckt, node_t net)
+{
+    int i;
+
+    for (i = 0; i < ckt->ndefn; i++)
+	if (ckt->defn[i] == net) return (asg_supply_net(node(net)) == 0);
+    return 0;
+}
+
+static void find_uses(subckt_t *ckt, node_t net, uses_t *u)
+{
+    node_t *nodes, *nodes2;
+    x_t *xp;
+    cell_t *cp;
+    int i, j, k, nn, type, type2, dir;
+
+    memset(u, 0, sizeof(uses_t));
+    for (j = 0; j < ckt->nm + ckt->nx; j++) {
+	type = get_transistor(ckt, j, &nodes, &nn);
+	if (type == ASG_NONE) continue;
+	use_transistor(u, net, nodes, (type == ASG_PMOS) || (type == ASG_PNP));
+	if (nn == 4) {
+	    if (nodes[3] == net) {
+		if (type == ASG_PMOS) u->pbulk++;
+		else u->nbulk++;
+	    }
+	    else if ((nodes[0] == net) || (nodes[2] == net)) u->apart++;
+	}
+
+	if ((nodes[0] != nodes[2]) && ((nodes[0] == net) || (nodes[2] == net)) &&
+		is_signal_pin(ckt, (nodes[0] == net) ? nodes[2] : nodes[0]))
+	    u->through++;
+
+	/* Look for the other half of a transmission gate */
+
+	if ((type != ASG_NMOS) || (nodes[0] == nodes[2])) continue;
+	if ((nodes[0] != net) && (nodes[2] != net)) continue;
+	for (k = 0; k < ckt->nm + ckt->nx; k++) {
+	    type2 = get_transistor(ckt, k, &nodes2, &nn);
+	    if (type2 != ASG_PMOS) continue;
+	    if (((nodes2[0] == nodes[0]) && (nodes2[2] == nodes[2])) ||
+			((nodes2[0] == nodes[2]) && (nodes2[2] == nodes[0]))) break;
+	}
+	if (k < ckt->nm + ckt->nx) u->pass++;
+    }
+    for (j = 0; j < ckt->nx; j++) {
+	xp = &ckt->x[j];
+	type = device_type(xp);
+	if ((type != ASG_NONE) && (type != ASG_OTHER)) continue;
+	cp = ((type == ASG_NONE) && (xp->xp != NULL)) ? find_cell(xp->xp, NULL) : NULL;
+	for (i = 0; i < xp->nn; i++) {
+	    if (xp->nodes[i] != net) continue;
+	    dir = 0;
+	    if (type == ASG_OTHER) {
+		if (spice_letter(xp) == 0)
+		    dir = asg_library_direction(xp->rest->str, xp->nn, i);
+	    }
+	    else if ((cp != NULL) && (i < cp->npins)) dir = cp->dirs[i];
+	    if (dir == 'i') u->in++;
+	    else if (dir == 'o') u->out++;
+	    else if (dir == 'p') u->pbulk++;
+	    else if (dir == 'g') u->nbulk++;
+	}
+    }
+}
+
+/* Find the direction of each pin:  'i' or 'o' for an input or output,	*/
+/* 'p' or 'g' for a supply, or 0 if that is not known.			*/
+
+static void find_directions(cell_t *cp)
+{
+    declared_t *dp;
+    uses_t u;
+    int i, supply, sense, bulk;
+
+    for (i = 0; i < cp->npins; i++) {
+	if ((supply = asg_supply_net(cp->pins[i])) != 0) {
+	    cp->dirs[i] = (supply == 1) ? 'g' : 'p';
+	    continue;
+	}
+	for (dp = declared; dp != NULL; dp = dp->next)
+	    if (!strcasecmp(dp->cell, cp->name) && !strcasecmp(dp->pin, cp->pins[i]))
+		break;
+	if (dp != NULL) {
+	    cp->dirs[i] = dp->dir;
+	    continue;
+	}
+
+	find_uses(cp->ckt, cp->ckt->defn[i], &u);
+	sense = u.gate + u.in;
+	bulk = u.nbulk + u.pbulk;
+	if (u.out > 0) cp->dirs[i] = 'o';
+
+	/* A supply connects to the bulk of whatever it connects to */
+
+	else if ((bulk > sense) && (u.apart == 0))
+	    cp->dirs[i] = (u.pbulk > 0) ? 'p' : 'g';
+	else if (u.nchan + u.pchan == 0) {
+	    if (sense > 0) cp->dirs[i] = 'i';
+	}
+
+	/* A transmission gate may go either way, but if there are	*/
+	/* several then this is probably the output of a multiplexer.	*/
+
+	else if (u.pass > 0) {
+	    if ((u.pass > 1) || ((u.nchan > 1) && (u.pchan > 1))) cp->dirs[i] = 'o';
+	}
+	else if ((u.nchan > 0) && (u.pchan > 0)) cp->dirs[i] = 'o';
+
+	/* The input of a current mirror, or a bias voltage */
+
+	else if ((u.diode > 0) || (sense > u.nchan + u.pchan)) cp->dirs[i] = 'i';
+
+	/* Only switches or an array of transistors, if all go to other pins */
+
+	else if (u.through < u.nchan + u.pchan) cp->dirs[i] = 'o';
+    }
+}
+
+/*--------------------------------------------------------------*/
 /* Draw a subcircuit on its own page, after any that it calls.	*/
 /* "last" is the subcircuit to put on the page where the import	*/
 /* was started, or NULL.					*/
@@ -826,7 +1090,8 @@ static void draw_subckt(subckt_t *ckt, subckt_t *last, int startpage)
 	if (ckt->x[j].xp != NULL) draw_subckt(ckt->x[j].xp, last, startpage);
 
     cp = new_cell(ckt, (char *)ckt->name, ckt->ndefn, ckt->defn);
-    cp->symbol = asg_make_symbol(cp->name, cp->npins, cp->pins);
+    find_directions(cp);
+    cp->symbol = asg_make_symbol(cp->name, cp->npins, cp->pins, cp->dirs);
 
     if (ckt == last) asg_goto_page(startpage);
     else asg_new_page(0, startpage);
@@ -926,6 +1191,7 @@ void generate_asg(spice_t *spice)
     else if (last == NULL)
 	fprintf(stderr, "No devices found in the SPICE file.\n");
     free_cells();
+    asg_forget_symbols();
     asg_close_library();
 }
 
@@ -942,16 +1208,18 @@ void generate_asg(spice_t *spice)
 static FILE *read_deck(FILE *fp)
 {
     FILE *ft = tmpfile();
-    char line[1024], *p;
-    int newline = 1, skip = 0, start = 0, first = 1, endskip;
+    char line[1024], cell[256], *p;
+    int newline = 1, skip = 0, start = 0, first = 1, endskip, more = 0;
 
     if (ft == NULL) return NULL;
+    cell[0] = 0;
     while (fgets(line, sizeof(line), fp) != NULL) {
 	endskip = 0;
 	if (newline) {
 	    for (p = line; isspace(*p); p++);
 	    start = !first;	/* The first line is a title */
 	    first = 0;
+	    read_directions(line, cell, sizeof(cell), &more);
 	    if (!strncasecmp(p, ".control", 8)) skip = 1;
 	    else if (!strncasecmp(p, ".endc", 5)) endskip = 1;
 	}
@@ -984,6 +1252,7 @@ int ReadSpice(FILE *fp)
    spice = spice_new(&scan);
    generate_asg(spice);
    spice_release(spice);
+   free_declared();
    if (ft != NULL) fclose(ft);
    return 0;
 }

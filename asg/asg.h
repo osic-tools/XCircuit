@@ -65,6 +65,14 @@ enum { SUPPLY_NONE = 0, SUPPLY_LOW, SUPPLY_HIGH };
 
 enum { ASG_NONE = 0, ASG_NMOS, ASG_PMOS, ASG_NPN, ASG_PNP, ASG_OTHER };
 
+/* Directions of the pins of a subcircuit */
+
+#define PIN_UNKNOWN 0
+#define PIN_INPUT 'i'
+#define PIN_OUTPUT 'o'
+#define PIN_HIGH 'p'		/* Positive supply */
+#define PIN_LOW 'g'		/* Ground or negative supply */
+
 /* Most parameters for one device */
 
 #define ASG_MAX_PARAMS 24
@@ -88,6 +96,8 @@ struct asg_part_s {
     char *name;			/* Name in the netlist */
     char *type;			/* Name of the xcircuit object */
     int index;			/* Used by the placement */
+    int flow;			/* Placed by signal flow */
+    int flow_index;
     int x, y;			/* Lower left corner */
     int w, h;
     int org_x, org_y;		/* Object origin, from the corner */
@@ -136,6 +146,7 @@ extern int asg_net_size(asg_net *);
 extern void asg_rotate(asg_part *, int);
 extern int asg_param_length(asg_part *);
 extern int asg_is_library(asg_part *);
+extern int asg_is_directed(asg_part *);
 extern int asg_text_box(asg_part *, int *, int *, int *, int *);
 extern int asg_supply_net(char *);
 extern int asg_bulk_supply(char *, int);
@@ -145,7 +156,8 @@ extern int asg_bulk_supply(char *, int);
 extern void asg_free_wires(asg_net *);
 extern void asg_add_segment(asg_net *, int, int, int, int);
 extern void asg_clean_wires(asg_net *);
-extern char *asg_make_symbol(char *, int, char **);
+extern char *asg_make_symbol(char *, int, char **, char *);
+extern void asg_forget_symbols(void);
 extern char *asg_find_symbol(char *);
 extern int asg_new_page(int, int);
 extern void asg_goto_page(int);
@@ -158,9 +170,17 @@ extern void asg_open_library(void);
 extern void asg_close_library(void);
 extern int asg_library_type(char *, int);
 extern int asg_library_multiplies(char *, int);
+extern int asg_library_direction(char *, int, int);
 extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
 extern int asg_add_generic_device(char *, int, char *, int, char **, int, char **,
 	char **);
+
+/* flow.c */
+
+extern int asg_flow_page(int);
+extern void asg_flow_place(void);
+extern void asg_flow_space(int);
+extern void asg_flow_done(void);
 
 /* stack.c and maze.c */
 

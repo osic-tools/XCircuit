@@ -451,6 +451,26 @@ int asg_library_multiplies(char *model, int nnodes)
     return FALSE;
 }
 
+/* Direction of one node of a device, going by the side of the symbol	*/
+/* that it is on:  Outputs are on the right.  Returns PIN_UNKNOWN if the */
+/* symbol does not have both inputs and outputs, or does not show it.	*/
+
+int asg_library_direction(char *model, int nnodes, int number)
+{
+    template *t;
+    int i, choice, x, y, in = 0, out = 0, result = PIN_UNKNOWN;
+
+    t = find_template(model, nnodes, NULL, 0, NULL, NULL, &choice);
+    if ((t == NULL) || (t->type != ASG_OTHER)) return PIN_UNKNOWN;
+    for (i = 0; i < nnodes; i++) {
+	if (t->hidden[i] || !pin_at(t->obj, t->node[i], &x, &y)) continue;
+	if ((x > 0) && (x > abs(y))) out++;
+	else in++;
+	if (i == number) result = ((x > 0) && (x > abs(y))) ? PIN_OUTPUT : PIN_INPUT;
+    }
+    return ((in > 0) && (out > 0)) ? result : PIN_UNKNOWN;
+}
+
 /* Remove units which the symbol has in its label */
 
 static char *remove_suffix(char *value, char *suffix)

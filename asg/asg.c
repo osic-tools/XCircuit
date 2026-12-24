@@ -877,6 +877,30 @@ int asg_is_library(asg_part *m)
 		strncmp(m->type, "asg_spice::", 11)) ? TRUE : FALSE;
 }
 
+/* Symbols made by asg_make_symbol() for which the sides of the pins do	*/
+/* not show their direction						*/
+
+static char **asg_undirected = NULL;
+static int asg_nundirected = 0;
+
+int asg_is_directed(asg_part *m)
+{
+    int i;
+
+    for (i = 0; i < asg_nundirected; i++)
+	if (!strcmp(m->type, asg_undirected[i])) return FALSE;
+    return TRUE;
+}
+
+/* Done at the end of an import */
+
+void asg_forget_symbols(void)
+{
+    while (asg_nundirected > 0) free(asg_undirected[--asg_nundirected]);
+    if (asg_undirected != NULL) free(asg_undirected);
+    asg_undirected = NULL;
+}
+
 /* Find how far the text of a symbol goes beyond its box, for symbols	*/
 /* from other libraries than asg_spice.  Returns FALSE if		*/
 /* asg_param_length() should be used.					*/
@@ -1179,34 +1203,77 @@ static void asg_add_pin_text(labelptr lab, char *prefix, int npins, char **pins)
     }
 }
 
-/* Create a box symbol in the user library.  The first half of the pins	*/
-/* go down the left side and the rest go down the right side.  Returns	*/
-/* the full name of the new object, which may differ from "name" if	*/
-/* there already is an object with that name.				*/
+/* Create a box symbol in the user library.  Inputs are on the left,	*/
+/* outputs on the right, and supplies at the top and bottom.  "dirs" has */
+/* the direction of each pin.  Any others go to the side with the fewest */
+/* pins.  If there are no inputs or outputs, or "dirs" is NULL, then the */
+/* first half of the pins are on the left and the rest on the right.	*/
+/* Returns the full name of the new object, which may differ from	*/
+/* "name" if there already is an object with that name.			*/
 
-char *asg_make_symbol(char *name, int npins, char **pins)
+#define SYM_ROW 32		/* Height of a line of text in the box */
+#define SYM_WIDTH(s) (SYM_CHAR * (int)strlen(s))
+#define SYM_GRID(x) (ASG_GRID * (((x) + ASG_GRID - 1) / ASG_GRID))
+
+char *asg_make_symbol(char *name, int npins, char **pins, char *dirs)
 {
     int libnum = xobjs.numlibs - 1;
-    int i, nleft, x, y, w, h, wleft = 0, wright = 0, len;
+    int i, x, y, w, h, total, others, len, rows, top, bottom, directed;
+    int num[4], wide[4], next[4];
+    char *side;
     objectptr obj;
     objinstptr inst;
     labelptr lab;
     polyptr *box;
 
-    nleft = (npins + 1) / 2;
+    /* Find the side for each pin.  Those not known are first marked -1	*/
+
+    side = (char *)malloc(npins + 1);
+    for (i = 0; i < 4; i++) num[i] = wide[i] = 0;
+    others = 0;
     for (i = 0; i < npins; i++) {
-	len = SYM_CHAR * strlen(pins[i]);
-	if (i < nleft) {
-	    if (len > wleft) wleft = len;
+	switch ((dirs == NULL) ? PIN_UNKNOWN : dirs[i]) {
+	    case PIN_INPUT: side[i] = SIDE_LEFT; break;
+	    case PIN_OUTPUT: side[i] = SIDE_RIGHT; break;
+	    case PIN_HIGH: side[i] = SIDE_UP; break;
+	    case PIN_LOW: side[i] = SIDE_DOWN; break;
+	    default: side[i] = -1; others++; break;
 	}
-	else if (len > wright) wright = len;
+	if (side[i] >= 0) num[(int)side[i]]++;
     }
-    w = (wleft + wright + 64) / 2;
-    if (w < SYM_CHAR * (int)strlen(name) / 2) w = SYM_CHAR * strlen(name) / 2;
-    if (w < 48) w = 48;
-    w = 32 * ((w + 31) / 32);
-    h = 16 * ((nleft > 0) ? nleft : 1) + 16;
-    h = 16 * ((h + 15) / 16);
+
+    /* Sides mean nothing without at least one input and one output */
+
+    directed = (num[SIDE_LEFT] > 0) && (num[SIDE_RIGHT] > 0);
+
+    /* Share out the rest, in order, so that both sides have the same	*/
+    /* number of pins if possible.					*/
+
+    total = others + num[SIDE_LEFT] + num[SIDE_RIGHT];
+    x = (total + 1) / 2 - num[SIDE_LEFT];
+    for (i = 0; i < npins; i++) {
+	if (side[i] < 0) {
+	    side[i] = (x-- > 0) ? SIDE_LEFT : SIDE_RIGHT;
+	    num[(int)side[i]]++;
+	}
+	y = SYM_WIDTH(pins[i]);
+	if ((side[i] == SIDE_LEFT) || (side[i] == SIDE_RIGHT))
+	    wide[(int)side[i]] = MAX(wide[(int)side[i]], y);
+	else
+	    wide[(int)side[i]] += MAX(SYM_GRID(y + 32), 64);
+    }
+
+    /* The name is above the pins at the sides, below any supplies.	*/
+    /* "w" and "h" are half of the size.				*/
+
+    w = MAX(wide[SIDE_LEFT] + wide[SIDE_RIGHT] + 64, SYM_WIDTH(name) + 32);
+    w = MAX(w, MAX(wide[SIDE_UP], wide[SIDE_DOWN]) + 32);
+    w = 32 * ((MAX(w, 96) / 2 + 31) / 32);
+    rows = MAX(1, MAX(num[SIDE_LEFT], num[SIDE_RIGHT]));
+    top = SYM_ROW + ((num[SIDE_UP] > 0) ? SYM_ROW : 0);
+    bottom = (num[SIDE_DOWN] > 0) ? 2 * SYM_ROW : 0;
+    h = (top + rows * SYM_PITCH + bottom + 16) / 2;
+    h = 32 * ((h + 31) / 32);
 
     obj = (objectptr)malloc(sizeof(object));
     initmem(obj);
@@ -1218,6 +1285,11 @@ char *asg_make_symbol(char *name, int npins, char **pins)
 		(xobjs.userlibs[libnum].number + 1) * sizeof(objectptr));
     xobjs.userlibs[libnum].library[xobjs.userlibs[libnum].number++] = obj;
     checkname(obj);
+    if (!directed) {
+	asg_undirected = (char **)realloc(asg_undirected,
+			(asg_nundirected + 1) * sizeof(char *));
+	asg_undirected[asg_nundirected++] = strdup(obj->name);
+    }
 
     asg_symbol_param(obj, "index", "?");
     asg_symbol_param(obj, "mult", "");
@@ -1232,18 +1304,46 @@ char *asg_make_symbol(char *name, int npins, char **pins)
     (*box)->points[3].x = w;
     (*box)->points[3].y = -h;
 
+    next[SIDE_LEFT] = next[SIDE_RIGHT] = h - top - SYM_PITCH / 2;
+    next[SIDE_UP] = -wide[SIDE_UP] / 2;
+    next[SIDE_DOWN] = -wide[SIDE_DOWN] / 2;
     for (i = 0; i < npins; i++) {
-	y = h - 16 - SYM_PITCH * ((i < nleft) ? i : i - nleft) - 16;
-	y = 16 * (int)floor((double)y / 16.0);
-	x = (i < nleft) ? -w : w;
-	asg_symbol_line(obj, x, y, (i < nleft) ? x - SYM_STUB : x + SYM_STUB, y);
-	asg_symbol_label(obj, LOCAL, (i < nleft) ? x - SYM_STUB : x + SYM_STUB, y,
-		(i < nleft) ? (ANCHOR_RIGHT | NOTLEFT | NOTBOTTOM) : NOTBOTTOM, pins[i]);
-	asg_symbol_label(obj, NORMAL, (i < nleft) ? x + 8 : x - 8, y,
-		(i < nleft) ? NOTBOTTOM : (ANCHOR_RIGHT | NOTLEFT | NOTBOTTOM), pins[i]);
+	if ((side[i] == SIDE_LEFT) || (side[i] == SIDE_RIGHT)) {
+	    int left = (side[i] == SIDE_LEFT);
+
+	    y = next[(int)side[i]];
+	    next[(int)side[i]] -= SYM_PITCH;
+	    x = left ? -w : w;
+	    asg_symbol_line(obj, x, y, left ? x - SYM_STUB : x + SYM_STUB, y);
+	    asg_symbol_label(obj, LOCAL, left ? x - SYM_STUB : x + SYM_STUB, y,
+		left ? (ANCHOR_RIGHT | NOTLEFT | NOTBOTTOM) : NOTBOTTOM, pins[i]);
+	    asg_symbol_label(obj, NORMAL, left ? x + 8 : x - 8, y,
+		left ? NOTBOTTOM : (ANCHOR_RIGHT | NOTLEFT | NOTBOTTOM), pins[i]);
+	}
+	else {
+	    int up = (side[i] == SIDE_UP);
+
+	    len = MAX(SYM_GRID(SYM_WIDTH(pins[i]) + 32), 64);
+	    x = next[(int)side[i]] + len / 2;
+	    next[(int)side[i]] += len;
+	    x = ASG_GRID * (int)floor((double)x / ASG_GRID);
+	    y = up ? h : -h;
+	    asg_symbol_line(obj, x, y, x, up ? y + SYM_STUB : y - SYM_STUB);
+	    asg_symbol_label(obj, LOCAL, x, up ? y + SYM_STUB : y - SYM_STUB,
+		up ? NOTLEFT : (NOTLEFT | NOTBOTTOM | ANCHOR_TOP), pins[i]);
+	    asg_symbol_label(obj, NORMAL, x, up ? y - 8 : y + 8,
+		up ? (NOTLEFT | NOTBOTTOM | ANCHOR_TOP) : NOTLEFT, pins[i]);
+	}
     }
-    asg_symbol_label(obj, NORMAL, 0, h + 8, NOTLEFT, GetCanonicalName(obj->name));
-    lab = asg_symbol_label(obj, NORMAL, 0, -h - 8, NOTLEFT | NOTBOTTOM | ANCHOR_TOP, "X");
+    free(side);
+    asg_symbol_label(obj, NORMAL, 0, h - top + SYM_ROW / 2, NOTLEFT | NOTBOTTOM,
+		GetCanonicalName(obj->name));
+    if (bottom > 0)
+	lab = asg_symbol_label(obj, NORMAL, 0, -h + bottom - SYM_ROW / 2,
+		NOTLEFT | NOTBOTTOM, "X");
+    else
+	lab = asg_symbol_label(obj, NORMAL, 0, -h - 8,
+		NOTLEFT | NOTBOTTOM | ANCHOR_TOP, "X");
     asg_add_part(&lab->string, PARAM_START, "index");
     asg_add_part(&lab->string, TEXT_STRING, " ");
     asg_add_part(&lab->string, PARAM_START, "mult");
