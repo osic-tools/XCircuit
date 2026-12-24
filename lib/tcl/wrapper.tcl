@@ -588,7 +588,7 @@ proc xcircuit::pageupdate { {subcommand "none"} } {
 	   .output.bbar.okay configure -command {wm withdraw .output}
 	}
 	make {
-	   xcircuit::newpagebutton [xcircuit::page label]
+	   # The page menu entry has already been made
 	}
 	default {
 	  .output.title.field configure -text \
@@ -2171,7 +2171,14 @@ proc xcircuit::newlibrarybutton {libname} {
 #----------------------------------------------------------------------
 
 proc xcircuit::newpagebutton {pagename {pageno 0}} {
-   if {[catch {.pagemenu index $pagename} result]} {
+   # The entry for page N is at menu index N + 1.  Do not search for the
+   # name when the page number is known, because names may be duplicated.
+   if {$pageno > 0} {
+      set exists [expr {[.pagemenu index end] > $pageno}]
+   } else {
+      set exists [expr {![catch {.pagemenu index $pagename}]}]
+   }
+   if {!$exists} {
       set target $pagename
       if {$pageno > 0} { set target $pageno }
       .pagemenu add command -label $pagename -command \
@@ -2192,7 +2199,7 @@ proc xcircuit::renamelib {libno libname} {
 proc xcircuit::renamepage {pageno pagename} {
    set target [expr $pageno + 1]
    .pagemenu entryconfigure $target -label $pagename -command \
-		"xcircuit::page \"$pagename\" goto"
+		"xcircuit::page $pageno goto"
 }
 
 #----------------------------------------------------------------------

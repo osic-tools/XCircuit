@@ -133,6 +133,24 @@ char *Tcl_Strdup(const char *s)
 }
 
 /*----------------------------------------------------------------------*/
+/* Evaluate a command given as a list of words, ignoring any error.	*/
+/* This is the same as evaluating "catch {<command>}", except that the	*/
+/* words may contain any characters, such as unbalanced braces.		*/
+/*----------------------------------------------------------------------*/
+
+void EvalCatch(int objc, Tcl_Obj *objv[])
+{
+   Tcl_Obj *script[2];
+   int i;
+
+   script[0] = Tcl_NewStringObj("catch", -1);
+   script[1] = Tcl_NewListObj(objc, objv);
+   for (i = 0; i < 2; i++) Tcl_IncrRefCount(script[i]);
+   Tcl_EvalObjv(xcinterp, 2, script, 0);
+   for (i = 0; i < 2; i++) Tcl_DecrRefCount(script[i]);
+}
+
+/*----------------------------------------------------------------------*/
 /* Reimplement vfprintf() as a call to Tcl_Eval().			*/
 /*----------------------------------------------------------------------*/
 
@@ -179,7 +197,8 @@ void tcl_vprintf(FILE *f, const char *fmt, va_list args_in)
 
     for (i = 24; *(outptr + i) != '\0'; i++) {
        if (*(outptr + i) == '\"' || *(outptr + i) == '[' ||
-	  	*(outptr + i) == ']' || *(outptr + i) == '\\')
+	  	*(outptr + i) == ']' || *(outptr + i) == '\\' ||
+		*(outptr + i) == '$')
 	  escapes++;
     }
 
@@ -189,7 +208,8 @@ void tcl_vprintf(FILE *f, const char *fmt, va_list args_in)
       escapes = 0;
       for (i = 24; *(outptr + i) != '\0'; i++) {
 	  if (*(outptr + i) == '\"' || *(outptr + i) == '[' ||
-	    		*(outptr + i) == ']' || *(outptr + i) == '\\') {
+	    		*(outptr + i) == ']' || *(outptr + i) == '\\' ||
+			*(outptr + i) == '$') {
 	     *(finalstr + i + escapes) = '\\';
 	     escapes++;
 	  }
@@ -7570,8 +7590,9 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 	 newpage((short)255);
 	 if (objc == 3) {
 	    curpage = xobjs.pagelist[areawin->page];
-	    strcpy(curpage->pageinst->thisobject->name,
+	    snprintf(curpage->pageinst->thisobject->name, 80, "%s",
 		Tcl_GetString(objv[2]));
+	    renamepage(areawin->page);
 	 }
 	 updatepagelib(PAGELIB, areawin->page);
 	 printname(topobject);
@@ -10367,32 +10388,30 @@ int xctcl_start(ClientData clientData, Tcl_Interp *interp,
 
 void W0vprintf(char *window, const char *format, va_list args_in)
 {
-   char tstr[128], *bigstr = NULL, *strptr;
-   int n, size;
+   char tstr[128], *bigstr = NULL;
+   int n;
    va_list args;
+   Tcl_Obj *command[3];
 
    if (window != NULL) {
-      sprintf(tstr, "catch {xcircuit::print %s {", window);
-      size = strlen(tstr);
-
       va_copy(args, args_in);
-      n = vsnprintf(tstr + size, 128 - size, format, args);
+      n = vsnprintf(tstr, 128, format, args);
       va_end(args);
 
-      if (n <= -1 || n > 125 - size) {
-         bigstr = malloc(n + size + 4);
-	 strncpy(bigstr, tstr, size);
+      if (n >= 128) {
+         bigstr = malloc(n + 1);
          va_copy(args, args_in);
-         vsnprintf(bigstr + size, n + 1, format, args);
+         vsnprintf(bigstr, n + 1, format, args);
          va_end(args);
-         strptr = bigstr;
-	 strcat(bigstr, "}}");
       }
-      else {
-         strptr = tstr;
-	 strcat(tstr, "}}");
-      }
-      Tcl_Eval(xcinterp, strptr);
+
+      /* Pass the text as an object and not as part of a script, so	*/
+      /* that it may contain characters which are special to Tcl.	*/
+
+      command[0] = Tcl_NewStringObj("xcircuit::print", -1);
+      command[1] = Tcl_NewStringObj(window, -1);
+      command[2] = Tcl_NewStringObj((bigstr != NULL) ? bigstr : tstr, -1);
+      EvalCatch(3, command);
       if (bigstr != NULL) free(bigstr);
    }
 }

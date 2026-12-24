@@ -962,10 +962,13 @@ Boolean xc_variable_expand(char *filename, int nchars)
 	 strncpy(filename, expanded, nchars);
 	 filename[nchars] = '\0';
          free(expanded);
+	 return True;
       }
-      else
-         *sptr = tmpchar;
-      return True;
+
+      /* Unknown variable:  Leave the name as it is.  Callers repeat	*/
+      /* this routine for as long as it returns True.			*/
+
+      *sptr = tmpchar;
    }
    return False;
 } 
@@ -1895,9 +1898,15 @@ void startloadfile(int libnum)
 {
    int savemode;
    short firstpage = areawin->page;
+   char filelist[STRSIZE];
 
    while (nextfilename()) {
+
+      /* Loading a file may overwrite _STR2, so keep the list of files */
+
+      strcpy(filelist, _STR2);
       loadfile(0, libnum);
+      strcpy(_STR2, filelist);
 
       /* find next undefined page */
 
@@ -1905,8 +1914,11 @@ void startloadfile(int libnum)
 	   xobjs.pagelist[areawin->page]->pageinst != NULL) areawin->page++;
       changepage(areawin->page);
    }
-   loadfile(0, libnum);
 
+   /* The list of files from the command line starts with an empty name, */
+   /* which leaves an empty page after the last one loaded.		 */
+
+   if (_STR[0] != '\0') loadfile(0, libnum);
 
    /* Prevent page change from being registered as an undoable action */
    savemode = eventmode;
@@ -1935,7 +1947,13 @@ void normalloadfile()
 
 void importfile()
 {
-   while (nextfilename()) loadfile(1, -1);
+   char filelist[STRSIZE];
+
+   while (nextfilename()) {
+      strcpy(filelist, _STR2);
+      loadfile(1, -1);
+      strcpy(_STR2, filelist);
+   }
    loadfile(1, -1);
 }
 

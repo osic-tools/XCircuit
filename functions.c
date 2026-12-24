@@ -1825,15 +1825,16 @@ nextgen:
 }
 
 /*------------------------------------------------------*/
-/* Center an object in the viewing window		*/
+/* Find the scale and position at which an object is	*/
+/* centered in a window of the given size.		*/
 /*------------------------------------------------------*/
 
-void centerview(objinstptr tinst)
+static void fitview(objinstptr tinst, int winwidth, int winheight,
+	float *scale, XPoint *pcorner)
 {
    XPoint origin, corner;
    Dimension width, height;
    float fitwidth, fitheight;
-   objectptr tobj = tinst->thisobject;
 
    origin = tinst->bbox.lowerleft;
    corner.x = origin.x + tinst->bbox.width;
@@ -1844,16 +1845,26 @@ void centerview(objinstptr tinst)
    width = corner.x - origin.x;
    height = corner.y - origin.y;
 
-   fitwidth = (float)areawin->width / ((float)width + 2 * DEFAULTGRIDSPACE);
-   fitheight = (float)areawin->height / ((float)height + 2 * DEFAULTGRIDSPACE);
+   fitwidth = (float)winwidth / ((float)width + 2 * DEFAULTGRIDSPACE);
+   fitheight = (float)winheight / ((float)height + 2 * DEFAULTGRIDSPACE);
 
-   tobj->viewscale = (fitwidth < fitheight) ?
+   *scale = (fitwidth < fitheight) ?
 		 min(MINAUTOSCALE, fitwidth) : min(MINAUTOSCALE, fitheight);
 
-   tobj->pcorner.x = origin.x - (areawin->width
-	       / tobj->viewscale - width) / 2;
-   tobj->pcorner.y = origin.y - (areawin->height
-	       / tobj->viewscale - height) / 2;
+   pcorner->x = origin.x - (winwidth / *scale - width) / 2;
+   pcorner->y = origin.y - (winheight / *scale - height) / 2;
+}
+
+/*------------------------------------------------------*/
+/* Center an object in the viewing window		*/
+/*------------------------------------------------------*/
+
+void centerview(objinstptr tinst)
+{
+   objectptr tobj = tinst->thisobject;
+
+   fitview(tinst, areawin->width, areawin->height, &tobj->viewscale,
+		&tobj->pcorner);
 
    /* Copy new position values to the current window */
 
@@ -1861,6 +1872,46 @@ void centerview(objinstptr tinst)
       areawin->pcorner = tobj->pcorner;
       areawin->vscale = tobj->viewscale;
    }
+}
+
+/*----------------------------------------------------------------------*/
+/* Adjust the view of an object which is not currently displayed after	*/
+/* the window has changed size from (oldwidth, oldheight).  A view	*/
+/* which was centered to fit the window stays that way.  Any other view	*/
+/* keeps its center point and its scale relative to the centered view.	*/
+/*----------------------------------------------------------------------*/
+
+void rescaleview(objinstptr tinst, int oldwidth, int oldheight)
+{
+   objectptr tobj = tinst->thisobject;
+   float oldfit, newfit, newscale, newx, newy;
+   XPoint oldcorner, newcorner;
+
+   if (oldwidth > 0 && oldheight > 0 && tobj->viewscale > 0) {
+      fitview(tinst, oldwidth, oldheight, &oldfit, &oldcorner);
+      if (tobj->viewscale != oldfit || tobj->pcorner.x != oldcorner.x ||
+		tobj->pcorner.y != oldcorner.y) {
+
+	 fitview(tinst, areawin->width, areawin->height, &newfit, &newcorner);
+	 newscale = tobj->viewscale * newfit / oldfit;
+	 newx = tobj->pcorner.x + (oldwidth / tobj->viewscale
+			- areawin->width / newscale) / 2;
+	 newy = tobj->pcorner.y + (oldheight / tobj->viewscale
+			- areawin->height / newscale) / 2;
+
+	 /* If the view would go out of bounds, then center it instead */
+
+	 if (newx > -32768 && newy > -32768 &&
+			newx + areawin->width / newscale < 32767 &&
+			newy + areawin->height / newscale < 32767) {
+	    tobj->viewscale = newscale;
+	    tobj->pcorner.x = (short)floor(newx + 0.5);
+	    tobj->pcorner.y = (short)floor(newy + 0.5);
+	    return;
+	 }
+      }
+   }
+   centerview(tinst);
 }
 
 /*-----------------------------------------------------------*/

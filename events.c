@@ -6402,8 +6402,9 @@ void resizearea(xcWidget w, caddr_t clientdata, caddr_t calldata)
    Arg	wargs[2];
 #endif
    XEvent discard;
-   int savewidth, saveheight;
+   int savewidth, saveheight, i;
    XCWindowData *thiswin;
+   objinstptr tinst;
 #ifndef HAVE_CAIRO
    XGCValues values;
 #endif /* !HAVE_CAIRO */
@@ -6479,6 +6480,19 @@ void resizearea(xcWidget w, caddr_t clientdata, caddr_t calldata)
 	 /* Re-compose the directores to match the new dimensions */
 	 composelib(LIBLIB);
 	 composelib(PAGELIB);
+
+	 /* Rescale all of the other pages and libraries */
+	 for (i = 0; i < xobjs.pages; i++) {
+	    if (xobjs.pagelist[i] == NULL) continue;
+	    tinst = xobjs.pagelist[i]->pageinst;
+	    if (tinst != NULL && tinst != areawin->topinstance)
+	       rescaleview(tinst, savewidth, saveheight);
+	 }
+	 for (i = 0; i < xobjs.numlibs; i++) {
+	    tinst = xobjs.libtop[i + LIBRARY];
+	    if (tinst != NULL && tinst != areawin->topinstance)
+	       rescaleview(tinst, savewidth, saveheight);
+	 }
 
          /* Re-center image in resized window */
          zoomview(NULL, NULL, NULL);
