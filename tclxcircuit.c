@@ -114,10 +114,6 @@ WaitVisibilityProc(ClientData clientData, XEvent *eventPtr)
   #endif
 #endif
 
-#ifdef ASG
-   extern int SetDebugLevel(int *level);
-#endif
-
 /*----------------------------------------------------------------------*/
 /* Reimplement strdup() to use Tcl_Alloc().				*/
 /* Note that "strdup" is defined as "Tcl_Strdup" in xcircuit.h.		*/
@@ -6533,16 +6529,6 @@ int xctcl_config(ClientData clientData, Tcl_Interp *interp,
 	 break;
 
       case DebugIdx:
-#ifdef ASG
-	 if (objc == 3) {
-	    result = Tcl_GetIntFromObj(interp, objv[2], &tmpint);
-	    if (result != TCL_OK) return result;
-	    SetDebugLevel(&tmpint);
-	 }
-	 else {
-	    Tcl_SetObjResult(interp, Tcl_NewIntObj(SetDebugLevel(NULL)));
-	 }
-#endif
 	 break;
 
 
@@ -7575,7 +7561,8 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 	 }
 	 else if (objc - nidx == 3) {
 	    filename = Tcl_GetString(objv[nidx + 2]);
-	    if (strcmp(filename, curpage->filename)) {
+	    if ((curpage->filename != NULL) &&
+			strcmp(filename, curpage->filename)) {
 	       Wprintf("Warning:  Filename is \"%s\" but will be "
 		   "saved as \"%s\"\n", curpage->filename, filename);
 	    }

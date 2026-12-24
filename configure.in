@@ -954,7 +954,7 @@ AC_ARG_ENABLE(asg,
   SUBDIRS="asg spiceparser"
   dnl Object files to link into the final executable or shared object
   dnl These must be in the correct order!
-     SUBLIB="asg/libasg.a spiceparser/libspiceparser.a"
+     SUBLIB="spiceparser/libspiceparser.a asg/libasg.a"
 ],)
 
 dnl Disable LGF (analog/diglog) file support.  Enabled by default.

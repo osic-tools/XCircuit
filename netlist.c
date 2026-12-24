@@ -3667,6 +3667,7 @@ char *parsepininfo(objinstptr cinst, char *mode, int pidx)
 			   while (*fnsh != ' ' && *fnsh != '\0') fnsh++;
 			   sout = malloc(fnsh - strt + 1);
 			   strncpy(sout, strt, fnsh - strt);
+			   sout[fnsh - strt] = '\0';
 			   return sout;
 			}
 			count++;

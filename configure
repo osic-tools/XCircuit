@@ -8116,7 +8116,7 @@ then :
   printf "%s\n" "#define CONFIGURED 1" >>confdefs.h
 
   SUBDIRS="asg spiceparser"
-         SUBLIB="asg/libasg.a spiceparser/libspiceparser.a"
+         SUBLIB="spiceparser/libspiceparser.a asg/libasg.a"
 
 fi
 
