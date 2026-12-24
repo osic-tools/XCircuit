@@ -14,6 +14,15 @@
 /* "lindex {nfet_01v8 nfet_01v8_lvt} 0", then the symbol can be used	*/
 /* for all of the models in the list.					*/
 /*									*/
+/* If the model is not from a list and has no fixed part, as in	*/
+/*									*/
+/*   spice:<class><index> %pD %pG %pS <subs> <model> w=<width>		*/
+/*   spice:<class><index> %p1 %p2 <value><units>			*/
+/*									*/
+/* then the symbol can be used for any device with the same first	*/
+/* letter.  These are used for the standard SPICE components, if there	*/
+/* is no symbol for the specific model.					*/
+/*									*/
 /* This way everything that is known about a PDK is in its libraries,	*/
 /* which must be loaded before reading the netlist.			*/
 /*									*/
@@ -53,6 +62,8 @@ typedef struct template_s {
     char *param[MAX_KEYS];	/* Such as "width" */
     char *suffix[MAX_KEYS];	/* Units after the parameter, or empty */
     int type;			/* See asg_library_type() */
+    int generic;		/* May be used for any model or value */
+    char *unitsparam;		/* Parameter for the units of the value */
     struct template_s *next;
 } template;
 
@@ -156,7 +167,7 @@ static int symbol_type(template *t)
 	return (y2 > y) ? ASG_PMOS : ASG_NMOS;
     if (pin_at(t->obj, "B", &x, &y) && pin_at(t->obj, "C", &x, &y) &&
 		pin_at(t->obj, "E", &x2, &y2))
-	return ASG_BIPOLAR;
+	return (y2 > y) ? ASG_PNP : ASG_NPN;
     return ASG_OTHER;
 }
 
@@ -168,6 +179,7 @@ static void free_template(template *t)
     if (t->indexparam) free(t->indexparam);
     if (t->modelparam) free(t->modelparam);
     if (t->prefix) free(t->prefix);
+    if (t->unitsparam) free(t->unitsparam);
     for (i = 0; i < t->nnodes; i++) free(t->node[i]);
     for (i = 0; i < t->nmodels; i++) free(t->models[i]);
     if (t->models) free(t->models);
@@ -187,6 +199,7 @@ static template *read_template(objectptr obj, char *text)
     template *t;
     char *p, *word[MAX_NODES + MAX_KEYS + 2], *rest, *eq;
     int i, n = 0, last = 0, used;
+    oparamptr ops;
 
     t = (template *)calloc(1, sizeof(template));
     t->obj = obj;
@@ -239,11 +252,15 @@ static template *read_template(objectptr obj, char *text)
 	t->prefix[p - word[last]] = 0;
 	if ((t->modelparam = get_param_name(p, &rest)) == NULL) goto bad;
 	if (*t->prefix == 0) {
-	    oparamptr ops = match_param(obj, t->modelparam);
-	    if ((ops == NULL) || (ops->type != XC_EXPR)) goto bad;
+	    ops = match_param(obj, t->modelparam);
+	    if ((ops != NULL) && (ops->type == XC_STRING)) {
+		t->generic = TRUE;
+		if (*rest != 0) t->unitsparam = get_param_name(rest, &rest);
+	    }
+	    else if ((ops == NULL) || (ops->type != XC_EXPR)) goto bad;
 	}
-	get_choices(t);
-	if ((*rest != 0) || (t->nmodels == 0)) goto bad;
+	if (!t->generic) get_choices(t);
+	if ((*rest != 0) || (!t->generic && (t->nmodels == 0))) goto bad;
     }
 
     for (i = last + 1; i < n; i++) {
@@ -257,6 +274,15 @@ static template *read_template(objectptr obj, char *text)
 	t->nkeys++;
     }
     t->type = symbol_type(t);
+
+    /* The first letter of the device name is the default of a parameter */
+    if (t->classparam != NULL) {
+	ops = match_param(obj, t->classparam);
+	if ((ops != NULL) && (ops->type == XC_STRING) &&
+		(ops->parameter.string != NULL) &&
+		(ops->parameter.string->type == TEXT_STRING))
+	    t->letter = *ops->parameter.string->data.string;
+    }
     return t;
 
 bad:
@@ -383,7 +409,8 @@ static template *find_template(char *model, int nnodes, char **nodes,
     int i, k, score, bestscore = 0;
 
     for (t = templates; t != NULL; t = t->next) {
-	if ((t->nnodes != nnodes) || ((k = find_model(t, model)) < 0)) continue;
+	if (t->generic || (t->nnodes != nnodes)) continue;
+	if ((k = find_model(t, model)) < 0) continue;
 	if (!keys_fit(t, nkeys, keys, values)) continue;
 	score = 1000;
 	for (i = 0; (nodes != NULL) && (i < nnodes); i++) {
@@ -411,6 +438,19 @@ int asg_library_type(char *model, int nnodes)
     return (t == NULL) ? ASG_NONE : t->type;
 }
 
+/* True if the symbol for a model can show a multiplier */
+
+int asg_library_multiplies(char *model, int nnodes)
+{
+    int i, choice;
+    template *t = find_template(model, nnodes, NULL, 0, NULL, NULL, &choice);
+
+    if (t != NULL)
+	for (i = 0; i < t->nkeys; i++)
+	    if (!strcasecmp(t->key[i], "m")) return TRUE;
+    return FALSE;
+}
+
 /* Remove units which the symbol has in its label */
 
 static char *remove_suffix(char *value, char *suffix)
@@ -422,19 +462,80 @@ static char *remove_suffix(char *value, char *suffix)
     return copy;
 }
 
+/* Find a symbol for any device with the given first letter.  "type" is	*/
+/* the type of a transistor.  Every parameter that the symbol writes to	*/
+/* the netlist must be known, except those which are normally 1, and	*/
+/* all of the hidden nodes must be the usual supply.			*/
+
+static template *find_generic(char letter, int type, int nnodes, char **nodes,
+	int nkeys, char **keys, char **values)
+{
+    template *t, *best = NULL;
+    int i, score, bestscore = 0;
+
+    for (t = templates; t != NULL; t = t->next) {
+	if (!t->generic || (t->nnodes != nnodes) || (t->type != type)) continue;
+	if (toupper(t->letter) != toupper(letter)) continue;
+	if (!keys_fit(t, nkeys, keys, values)) continue;
+	for (i = 0; i < t->nkeys; i++) {
+	    if (IS_MULT(t->key[i]) || !strcasecmp(t->key[i], "nf")) continue;
+	    if (find_key(t->key[i], nkeys, keys, values) == NULL) break;
+	}
+	if (i < t->nkeys) continue;
+	for (i = 0; i < nnodes; i++) {
+	    if (!t->hidden[i]) continue;
+	    if ((type == ASG_NMOS) || (type == ASG_PMOS)) {
+		if (!asg_bulk_supply(nodes[i], type == ASG_PMOS)) break;
+	    }
+	    else if (asg_supply_net(nodes[i]) == SUPPLY_NONE) break;
+	}
+	if (i < nnodes) continue;
+
+	/* Among equals, take the one which shows the most parameters, and */
+	/* then the newest of the standard libraries.			   */
+	score = 4 * t->nkeys;
+	if (!strncmp(t->obj->name, "analoglib3::", 12)) score += 3;
+	else if (strncmp(t->obj->name, "analoglib2::", 12)) score += 2;
+	if ((best == NULL) || (score > bestscore)) {
+	    best = t;
+	    bestscore = score;
+	}
+    }
+    return best;
+}
+
+/* Divide a value such as "36.1f" into a number and units */
+
+static void add_value_and_units(template *t, char *value)
+{
+    static char *units[] = {"meg", "f", "p", "n", "u", "m", "k", "g", "t", NULL};
+    char *end, *number;
+    int i;
+
+    strtod(value, &end);
+    if ((end != value) && (*end != 0))
+	for (i = 0; units[i] != NULL; i++)
+	    if (!strcasecmp(end, units[i])) {
+		number = strdup(value);
+		number[end - value] = 0;
+		asg_add_param(t->modelparam, number);
+		asg_add_param(t->unitsparam, end);
+		free(number);
+		return;
+	    }
+    asg_add_param(t->modelparam, value);
+    asg_add_param(t->unitsparam, "");
+}
+
 /* Add a device with a symbol from a library.  Returns FALSE if there is */
 /* none.								*/
 
-int asg_add_library_device(char *name, char *model, int nnodes, char **nodes,
-	int nkeys, char **keys, char **values)
+static void add_template_device(template *t, char *name, char *model, int choice,
+	int nnodes, char **nodes, int nkeys, char **keys, char **values)
 {
-    template *t;
     oparamptr ops;
     char text[8], *value, *expr;
-    int i, j, choice, len;
-
-    t = find_template(model, nnodes, nodes, nkeys, keys, values, &choice);
-    if (t == NULL) return FALSE;
+    int i, j, len;
 
     asg_add_device(name, t->obj->name);
     if (t->classparam != NULL) {
@@ -445,7 +546,9 @@ int asg_add_library_device(char *name, char *model, int nnodes, char **nodes,
     else if (toupper(*name) == toupper(t->letter)) name++;
     asg_add_param(t->indexparam, name);
 
-    if (t->modelparam != NULL) {
+    if (t->unitsparam != NULL) add_value_and_units(t, model);
+    else if (t->generic) asg_add_param(t->modelparam, model);
+    else if (t->modelparam != NULL) {
 	ops = match_param(t->obj, t->modelparam);
 	if (ops->type == XC_EXPR) {
 	    for (len = 32, i = 0; i < t->nmodels; i++) len += strlen(t->models[i]) + 1;
@@ -482,6 +585,30 @@ int asg_add_library_device(char *name, char *model, int nnodes, char **nodes,
 	asg_add_param(t->param[i], value);
 	free(value);
     }
+}
+
+int asg_add_library_device(char *name, char *model, int nnodes, char **nodes,
+	int nkeys, char **keys, char **values)
+{
+    template *t;
+    int choice;
+
+    t = find_template(model, nnodes, nodes, nkeys, keys, values, &choice);
+    if (t == NULL) return FALSE;
+    add_template_device(t, name, model, choice, nnodes, nodes, nkeys, keys, values);
+    return TRUE;
+}
+
+/* The same for a standard SPICE component of any model or value */
+
+int asg_add_generic_device(char *name, int type, char *model, int nnodes,
+	char **nodes, int nkeys, char **keys, char **values)
+{
+    template *t;
+
+    t = find_generic(*name, type, nnodes, nodes, nkeys, keys, values);
+    if (t == NULL) return FALSE;
+    add_template_device(t, name, model, 0, nnodes, nodes, nkeys, keys, values);
     return TRUE;
 }
 

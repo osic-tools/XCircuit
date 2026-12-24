@@ -40,7 +40,10 @@ extern void asg_add_param(char *, char *);
 extern void asg_open_library(void);
 extern void asg_close_library(void);
 extern int asg_library_type(char *, int);
+extern int asg_library_multiplies(char *, int);
 extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
+extern int asg_add_generic_device(char *, int, char *, int, char **, int, char **,
+	char **);
 
 /* Parameters:  device index is the name without its leading letter;	*/
 /* "36.1fF" is split into value "36.1" and units "f".			*/
@@ -69,18 +72,28 @@ static void add_value(char *str)
    asg_add_param("units", units);
 }
 
+/* The parser skips the quote at the start of a value like 'wp*2', but	*/
+/* not the one at the end.						*/
+
+static char *card_text(card_t *cp)
+{
+   return ((cp->val != NULL) && (cp->val[-1] == '\'')) ? cp->val - 1 : cp->val;
+}
+
 static char *card_value(card_t *cp, char *key)
 {
    for (; cp != NULL; cp = cp->next)
-      if (cp->str && cp->val && !strcmp(cp->str, key)) return cp->val;
+      if (cp->str && cp->val && !strcmp(cp->str, key)) return card_text(cp);
    return NULL;
 }
 
 /*--------------------------------------------------------------*/
-/* PDK devices are usually subcircuits.  Recognize them by name	*/
-/* and draw them with the generic symbols.  The first match in	*/
-/* the table is used.  Extra nodes (such as the substrate of a	*/
-/* resistor) are not drawn.					*/
+/* Devices are drawn with symbols from the loaded libraries;	*/
+/* see asg/symbol.c.  Those that are written as subcircuits and	*/
+/* have no symbol are drawn as boxes.  Those that start with a	*/
+/* standard SPICE letter use a symbol for any model or value,	*/
+/* from AnalogLib3 or AnalogLib2 if possible.  The library	*/
+/* asg_spice has what is missing from those.			*/
 /*--------------------------------------------------------------*/
 
 /* The source and drain of a MOSFET can be exchanged, except in the	*/
@@ -136,53 +149,9 @@ static void add_mosfet(char *name, int ptype, node_t *nodes)
     }
 }
 
-typedef struct {
-    char *match;	/* Part of the subcircuit name */
-    char *symbol;	/* Object in the asg_spice library */
-    char letter;	/* SPICE device type of the symbol */
-    int nodes;		/* Number of nodes used */
-    char *pins[4];	/* Pin names, in node order */
-} pdkmap_t;
+/* What a device is.  The same as in asg/asg.h */
 
-static pdkmap_t pdkmap[] = {
-    {"cap_",  "CAPC",  'c', 2, {"1", "2", NULL, NULL}},	/* Before "nmos" */
-    {"nfet",  "MSFET", 'm', 4, {"D", "G", "S", "B"}},
-    {"nmos",  "MSFET", 'm', 4, {"D", "G", "S", "B"}},
-    {"pfet",  "PMOS",  'm', 4, {"D", "G", "S", "B"}},
-    {"pmos",  "PMOS",  'm', 4, {"D", "G", "S", "B"}},
-    {"npn",   "NPN",   'q', 3, {"C", "B", "E", NULL}},
-    {"pnp",   "PNP",   'q', 3, {"C", "B", "E", NULL}},
-    {"diode", "DIODE", 'd', 2, {"P", "M", NULL, NULL}},
-    {"antenna", "DIODE", 'd', 2, {"P", "M", NULL, NULL}},
-    {"res_",  "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {"polyf_", "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {"plus_u", "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {"rhigh", "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {"rppd",  "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {"rsil",  "RESTR", 'r', 2, {"1", "2", NULL, NULL}},
-    {NULL}
-};
-
-/* Devices which have a symbol in a library.  See asg/symbol.c.  The	*/
-/* tables here are only used if there is none.				*/
-
-static pdkmap_t library_nmos = {NULL, "MSFET", 'm', 4};
-static pdkmap_t library_pmos = {NULL, "PMOS", 'm', 4};
-static pdkmap_t library_bipolar = {NULL, "NPN", 'q', 3};
-static pdkmap_t library_other = {NULL, NULL, 'x', 2};
-
-/* Known PDK prefixes, so that a user's own "my_nmos_switch" is not matched */
-
-static char *pdkprefix[] = {"sky130_fd_pr__", "sg13_", NULL};
-
-/* The devices of some PDKs (gf180mcu, and the passive devices of	*/
-/* sg13g2) have no prefix.  These are the starts of their names.	*/
-
-static char *pdkname[] = {"nfet_0", "pfet_0", "cap_mim_", "cap_nmos_",
-    "cap_pmos_", "cap_cmim", "cap_cmom", "ppolyf_", "npolyf_", "nplus_u",
-    "pplus_u", "diode_nd2ps", "diode_pd2nw", "npn_1", "npn_0", "pnp_1",
-    "pnp_0", "rhigh", "rppd", "rsil", "npn13g2", "pnpmpa", "dantenna",
-    "dpantenna", NULL};
+enum { ASG_NONE = 0, ASG_NMOS, ASG_PMOS, ASG_NPN, ASG_PNP, ASG_OTHER };
 
 static int is_empty(subckt_t *ckt)
 {
@@ -202,42 +171,51 @@ static char *call_model(x_t *xp, int nodes)
     return sub;
 }
 
-/* Find the table entry for a subcircuit call, or NULL if it is not a	*/
-/* PDK device.  Magic makes cells with names like "sg13_lv_nmos_X2QW8R"	*/
-/* which are defined in the file, and so are not devices.		*/
+/* The model name together with the area, if there is one.  Must be freed. */
 
-static pdkmap_t *find_pdk_device(x_t *xp)
+static char *model_text(x_t *xp, int nodes)
 {
-    pdkmap_t *pm;
-    char *sub = xp->rest->str, **pre, *base = NULL;
+    char *model = call_model(xp, nodes), *sub = xp->rest->str, *text;
 
-    if (!strncmp(xp->deck->card->str, "x~", 2)) {	/* See read_deck() */
-	switch (xp->deck->card->str[2]) {
-	    case 'd': base = "diode"; break;
-	    default:
-		base = (strstr(call_model(xp, 3), "pnp") != NULL) ? "pnp" : "npn";
-		break;
-	}
+    text = (char *)malloc(strlen(model) + strlen(sub) + 2);
+    strcpy(text, model);
+    if (model != sub) {
+	strcat(text, " ");
+	strcat(text, sub);
     }
-    else {
-	if ((xp->xp != NULL) && !is_empty(xp->xp)) return NULL;
-	switch (asg_library_type(sub, xp->nn)) {
-	    case 1: return &library_nmos;
-	    case 2: return &library_pmos;
-	    case 3: return &library_bipolar;
-	    case 4: return &library_other;
-	}
-    }
-    for (pre = pdkprefix; *pre != NULL; pre++)
-	if (!strncmp(sub, *pre, strlen(*pre))) base = sub + strlen(*pre);
-    if (base == NULL)
-	for (pre = pdkname; *pre != NULL; pre++)
-	    if (!strncmp(sub, *pre, strlen(*pre))) base = sub;
-    if (base == NULL) return NULL;
+    return text;
+}
 
-    for (pm = pdkmap; pm->match != NULL; pm++)
-	if (strstr(base, pm->match) != NULL) break;
-    return ((pm->match == NULL) || (xp->nn < pm->nodes)) ? NULL : pm;
+/* Number of nodes, not counting a model which was taken for one */
+
+static int call_nodes(x_t *xp, int nodes)
+{
+    return (call_model(xp, nodes) == xp->rest->str) ? xp->nn : xp->nn - 1;
+}
+
+/* The parser knows diodes and bipolar transistors as subcircuit calls;	*/
+/* see read_deck().  Returns the letter "d" or "q", or 0.		*/
+
+static char spice_letter(x_t *xp)
+{
+    char *name = xp->deck->card->str;
+
+    return strncmp(name, "x~", 2) ? 0 : name[2];
+}
+
+/* Find the type of a subcircuit call, or ASG_NONE if it is not a device */
+/* with a symbol.  Magic makes cells with names that start with that of	*/
+/* a device;  they are defined in the file, and so are not devices.	*/
+
+static int device_type(x_t *xp)
+{
+    switch (spice_letter(xp)) {
+	case 'd': return ASG_OTHER;
+	case 'q':
+	    return (strstr(call_model(xp, 3), "pnp") != NULL) ? ASG_PNP : ASG_NPN;
+    }
+    if ((xp->xp != NULL) && !is_empty(xp->xp)) return ASG_NONE;
+    return asg_library_type(xp->rest->str, xp->nn);
 }
 
 /* Index of a device in a subcircuit call:  "XM3" is drawn as M3 */
@@ -281,8 +259,10 @@ static void add_mult(double mult, card_t *cp)
 
 #define MAX_LIB_KEYS 32
 
-static int add_library_device(char *name, char *model, int nn, node_t *nodes,
-	card_t *card, double mult)
+/* If "type" is not ASG_NONE then a symbol for any model or value will do */
+
+static int add_library_device(char *name, int type, char *model, int nn,
+	node_t *nodes, card_t *card, double mult)
 {
     char **names, *keys[MAX_LIB_KEYS], *values[MAX_LIB_KEYS], total[32];
     card_t *cp;
@@ -303,51 +283,47 @@ static int add_library_device(char *name, char *model, int nn, node_t *nodes,
 			((mult > 0.0) && !strcmp(cp->str, "m")))
 	    continue;
 	keys[n] = cp->str;
-	values[n++] = cp->val;
+	values[n++] = card_text(cp);
     }
     names = (char **)malloc((nn + 1) * sizeof(char *));
     for (i = 0; i < nn; i++) names[i] = node(nodes[i]);
     result = asg_add_library_device(name, model, nn, names, n, keys, values);
+    if (!result && (type != ASG_NONE))
+	result = asg_add_generic_device(name, type, model, nn, names, n, keys, values);
     free(names);
     return result;
 }
 
-/* Passive devices of a PDK */
-
 static void add_call(x_t *, double, int);
 
-static void add_pdk_passive(x_t *xp, pdkmap_t *pm)
+/* Devices other than transistors which are written as subcircuits, and	*/
+/* diodes								*/
+
+static void add_other(x_t *xp, double mult)
 {
-    char *name = xp->deck->card->str, *w, *l, size[128];
+    char *name = xp->deck->card->str, *text;
     card_t *card = xp->deck->card;
 
-    if (add_library_device(name, call_model(xp, 2), xp->nn, xp->nodes, card,
-		get_mult(card))) return;
+    if (add_library_device(name, ASG_NONE, call_model(xp, 2), call_nodes(xp, 2),
+		xp->nodes, card, mult)) return;
 
-    /* A library symbol which cannot show all of the parameters */
-    if (pm->symbol == NULL) {
-	add_call(xp, get_mult(card), 0);
-	return;
+    if ((spice_letter(xp) == 'd') && (xp->nn >= 2)) {
+	text = model_text(xp, 2);
+	if (add_library_device(name, ASG_OTHER, text, 2, xp->nodes, card, mult)) {
+	    free(text);
+	    return;
+	}
+	asg_add_device(name, "DIODE");
+	asg_add_pin("P", node(xp->nodes[0]));
+	asg_add_pin("M", node(xp->nodes[1]));
+	asg_add_param("index", call_index(name, 'd'));
+	asg_add_param("model", text);
+	add_mult(mult, card);
+	free(text);
     }
-    asg_add_device(name, pm->symbol);
-    asg_add_pin(pm->pins[0], node(xp->nodes[0]));
-    asg_add_pin(pm->pins[1], node(xp->nodes[1]));
-
-    asg_add_param("index", call_index(name, pm->letter));
-    asg_add_param("model", call_model(xp, 2));
-    if (((w = card_value(card, "w")) == NULL) &&
-		((w = card_value(card, "r_width")) == NULL))
-	w = card_value(card, "c_width");
-    if (((l = card_value(card, "l")) == NULL) &&
-		((l = card_value(card, "r_length")) == NULL))
-	l = card_value(card, "c_length");
-    if ((pm->letter == 'r') || (pm->letter == 'c')) {
-	snprintf(size, sizeof(size), "%s%s%s", w ? w : "", (w && l) ? "x" : "",
-		l ? l : "");
-	asg_add_param("value", size);
-	asg_add_param("units", "");
-    }
-    add_mult(get_mult(card), card);
+    else
+	/* The symbol cannot show all of the parameters */
+	add_call(xp, mult, 0);
 }
 
 /*--------------------------------------------------------------*/
@@ -357,16 +333,18 @@ static void add_pdk_passive(x_t *xp, pdkmap_t *pm)
 
 typedef struct {
     char *name;
-    char *symbol;		/* NULL for a MOSFET */
-    int ptype;
+    int type;			/* ASG_NMOS, ASG_PMOS, ASG_NPN, or ASG_PNP */
     int nn;			/* Number of nodes used, 4 or 3 */
     int nall;			/* Number of nodes in the netlist */
     node_t *nodes;
     char *model;
+    char *text;			/* Model and area */
     card_t *card;		/* Where to look for parameters */
     double mult;		/* Total multiplier, 0 if not a number */
     int merged;			/* Is part of another transistor */
     int strip;			/* Drop the array index from the name */
+    int spice;			/* Is an "M" or "Q" device */
+    x_t *call;			/* The subcircuit call, if it is not */
 } tran_t;
 
 /* Parameters that must be the same.  Areas and perimeters are not	*/
@@ -399,7 +377,7 @@ static int is_parallel(tran_t *a, tran_t *b)
     for (i = 3; i < a->nall; i++)
 	if (a->nodes[i] != b->nodes[i]) return 0;
     if ((a->mult == 0.0) || (b->mult == 0.0)) return 0;
-    if (strcmp(a->model, b->model)) return 0;
+    if (strcmp(a->text, b->text)) return 0;
     for (i = 0; tranparams[i] != NULL; i++)
 	if (!same_value(card_value(a->card, tranparams[i]),
 		card_value(b->card, tranparams[i]))) return 0;
@@ -444,23 +422,31 @@ static void add_transistor(tran_t *tr)
     char *name = strdup(tr->name);
 
     if (tr->strip) name[base_length(name)] = 0;
-    if (tr->nn == 4) fix_source(tr->ptype, tr->nodes, tr->model);
-    if (add_library_device(name, tr->model, tr->nall, tr->nodes, tr->card,
-		tr->mult)) {
+    if (tr->nn == 4) fix_source(tr->type == ASG_PMOS, tr->nodes, tr->model);
+    if (add_library_device(name, ASG_NONE, tr->model, tr->nall, tr->nodes,
+		tr->card, tr->mult) ||
+		(tr->spice && add_library_device(name, tr->type, tr->text,
+		tr->nall, tr->nodes, tr->card, tr->mult))) {
+	free(name);
+	return;
+    }
+    if (!tr->spice) {
+	/* The symbol cannot show all of the parameters */
+	add_call(tr->call, tr->mult, tr->strip);
 	free(name);
 	return;
     }
     if (tr->nn == 4)
-	add_mosfet(name, tr->ptype, tr->nodes);
+	add_mosfet(name, tr->type == ASG_PMOS, tr->nodes);
     else {
-	asg_add_device(name, tr->symbol);
+	asg_add_device(name, (tr->type == ASG_PNP) ? "PNP" : "NPN");
 	asg_add_pin("C", node(tr->nodes[0]));
 	asg_add_pin("B", node(tr->nodes[1]));
 	asg_add_pin("E", node(tr->nodes[2]));
     }
 
     asg_add_param("index", call_index(name, (tr->nn == 4) ? 'm' : 'q'));
-    asg_add_param("model", tr->model);
+    asg_add_param("model", tr->text);
     asg_add_param("width", card_value(tr->card, "w"));
     asg_add_param("length", card_value(tr->card, "l"));
     add_mult(tr->mult, tr->card);
@@ -553,12 +539,50 @@ static int same_call(x_t *a, x_t *b)
 	if ((ca->str == NULL) || (cb->str == NULL)) return 0;
 	if (strcmp(ca->str, cb->str)) return 0;
 	if (!strcmp(ca->str, "m")) continue;
+	if (!strcmp(ca->str, "ad") || !strcmp(ca->str, "as") ||
+		!strcmp(ca->str, "pd") || !strcmp(ca->str, "ps")) continue;
 	if ((ca->val == NULL) || (cb->val == NULL)) {
 	    if (ca->val != cb->val) return 0;
 	}
 	else if (strcmp(ca->val, cb->val)) return 0;
     }
     return (ca == NULL) && (cb == NULL);
+}
+
+/* Parameters of a subcircuit call are shown below its symbol, together	*/
+/* with the multiplier.  Leave out those that only have to do with the	*/
+/* layout of a transistor.						*/
+
+static void add_call_params(x_t *xp, double mult)
+{
+    static char *skip[] = {"m", "mult", "par", "ad", "as", "pd", "ps", "nrd", "nrs",
+	"sa", "sb", "sd", NULL};
+    char *text, **sp, number[32];
+    card_t *cp;
+    int len = 64;
+
+    for (cp = xp->rest->next; cp != NULL; cp = cp->next)
+	len += strlen(cp->str) + (cp->val ? strlen(cp->val) : 0) + 3;
+    text = (char *)malloc(len);
+    *text = 0;
+    for (cp = xp->rest->next; cp != NULL; cp = cp->next) {
+	if (cp->val == NULL) continue;
+	for (sp = skip; *sp != NULL; sp++)
+	    if (!strcmp(cp->str, *sp)) break;
+	if (*sp != NULL) continue;
+	if (*text != 0) strcat(text, " ");
+	sprintf(text + strlen(text), "%s=%s", cp->str, card_text(cp));
+    }
+    if (mult != 1.0) {
+	if (*text != 0) strcat(text, " ");
+	if (mult == 0.0) sprintf(text + strlen(text), "m=%s", card_value(xp->rest, "m"));
+	else {
+	    snprintf(number, sizeof(number), "m=%g", mult);
+	    strcat(text, number);
+	}
+    }
+    if (*text != 0) asg_add_param("mult", text);
+    free(text);
 }
 
 /* A call to a subcircuit.  "mult" is the total of those in parallel,	*/
@@ -598,11 +622,38 @@ static void add_call(x_t *xp, double mult, int strip)
     for (i = 0; (i < xp->nn) && (i < cp->npins); i++)
 	asg_add_pin(cp->pins[i], node(xp->nodes[i]));
     add_index(name);
-    add_mult(mult, xp->rest);
+    add_call_params(xp, mult);
     if (strip) free(name);
 }
 
-/* All subcircuit calls of a circuit that are not PDK devices */
+/* All devices with a library symbol, other than transistors.  Those in	*/
+/* parallel are combined if their symbol can show a multiplier.		*/
+
+static void add_others(subckt_t *ckt)
+{
+    char *merged;
+    x_t *xp;
+    double mult;
+    int i, j;
+
+    merged = (char *)calloc(ckt->nx + 1, 1);
+    for (i = 0; i < ckt->nx; i++) {
+	xp = &ckt->x[i];
+	if (merged[i]) continue;
+	if (device_type(xp) != ASG_OTHER) continue;
+	mult = get_mult(xp->rest);
+	if (asg_library_multiplies(call_model(xp, 2), xp->nn))
+	    for (j = i + 1; j < ckt->nx; j++) {
+		if (merged[j] || !same_call(xp, &ckt->x[j])) continue;
+		mult += get_mult(ckt->x[j].rest);
+		merged[j] = 1;
+	    }
+	add_other(xp, mult);
+    }
+    free(merged);
+}
+
+/* All subcircuit calls of a circuit that are not devices */
 
 static void add_calls(subckt_t *ckt)
 {
@@ -613,7 +664,7 @@ static void add_calls(subckt_t *ckt)
     mult = (double *)calloc(ckt->nx + 1, sizeof(double));
     merged = (char *)calloc(ckt->nx + 1, 1);
     for (i = 0; i < ckt->nx; i++) {
-	if (find_pdk_device(&ckt->x[i]) != NULL) merged[i] = 1;
+	if (device_type(&ckt->x[i]) != ASG_NONE) merged[i] = 1;
 	mult[i] = get_mult(ckt->x[i].rest);
     }
     for (i = 0; i < ckt->nx; i++) {
@@ -644,14 +695,61 @@ static void add_calls(subckt_t *ckt)
 }
 
 /*--------------------------------------------------------------*/
+/* Standard components with two nodes.  Unless there is a	*/
+/* symbol for the model, everything after the nodes other than	*/
+/* the multiplier is kept as the value.				*/
+/*--------------------------------------------------------------*/
+
+static char *value_text(card_t *card)
+{
+    card_t *cp;
+    char *text;
+    int len = 1;
+
+    for (cp = card; cp != NULL; cp = cp->next)
+	len += strlen(cp->str) + (cp->val ? strlen(cp->val) + 2 : 0) + 1;
+    text = (char *)malloc(len);
+    *text = 0;
+    for (cp = card; cp != NULL; cp = cp->next) {
+	if ((cp->val != NULL) && !strcmp(cp->str, "m")) continue;
+	if (*text != 0) strcat(text, " ");
+	strcat(text, cp->str);
+	if (cp->val != NULL) {
+	    strcat(text, "=");
+	    strcat(text, card_text(cp));
+	}
+    }
+    return text;
+}
+
+static void add_component(deck_t *deck, card_t *card, node_t *nodes, char *symbol,
+	char *pin1, char *pin2)
+{
+    char *name = deck->card->str, *value;
+    double mult = get_mult(card);
+
+    if (add_library_device(name, ASG_NONE, card ? card->str : "", 2, nodes, card,
+		mult)) return;
+    value = value_text(card);
+    if (!add_library_device(name, ASG_OTHER, value, 2, nodes, card, mult)) {
+	asg_add_device(name, symbol);
+	asg_add_pin(pin1, node(nodes[0]));
+	asg_add_pin(pin2, node(nodes[1]));
+	add_index(name);
+	add_value(value);
+	add_mult(mult, card);
+    }
+    free(value);
+}
+
+/*--------------------------------------------------------------*/
 /* Pass the devices of one circuit to the generator	*/
 /*--------------------------------------------------------------*/
 
 static void add_devices(subckt_t *ckt)
 {
-      int j, n = 0;
+      int j, n = 0, type;
       tran_t *tran, *tr;
-      pdkmap_t *pm;
 
       /* Collect the transistors, and combine those in parallel */
       /* (to be done---use model information to determine if this is a	*/
@@ -661,24 +759,28 @@ static void add_devices(subckt_t *ckt)
       for (j = 0; j < ckt->nm; j++) {
 	 tr = tran + n++;
 	 tr->name = ckt->m[j].deck->card->str;
-	 tr->ptype = (ckt->m[j].type == 'p');
+	 tr->type = (ckt->m[j].type == 'p') ? ASG_PMOS : ASG_NMOS;
+	 tr->spice = 1;
 	 tr->nn = tr->nall = 4;
 	 tr->nodes = ckt->m[j].nodes;
 	 tr->model = ckt->m[j].rest->str;
+	 tr->text = strdup(tr->model);
 	 tr->card = ckt->m[j].rest;
 	 tr->mult = get_mult(tr->card);
       }
       for (j = 0; j < ckt->nx; j++) {
-	 pm = find_pdk_device(&ckt->x[j]);
-	 if ((pm == NULL) || (pm->nodes < 3)) continue;
+	 type = device_type(&ckt->x[j]);
+	 if ((type == ASG_NONE) || (type == ASG_OTHER)) continue;
 	 tr = tran + n++;
 	 tr->name = ckt->x[j].deck->card->str;
-	 tr->symbol = pm->symbol;
-	 tr->ptype = !strcmp(pm->symbol, "PMOS");
-	 tr->nn = pm->nodes;
-	 tr->nall = ckt->x[j].nn;
+	 tr->type = type;
+	 tr->spice = (spice_letter(&ckt->x[j]) != 0);
+	 tr->call = &ckt->x[j];
+	 tr->nn = ((type == ASG_NPN) || (type == ASG_PNP)) ? 3 : 4;
+	 tr->nall = call_nodes(&ckt->x[j], tr->nn);
 	 tr->nodes = ckt->x[j].nodes;
 	 tr->model = call_model(&ckt->x[j], tr->nn);
+	 tr->text = model_text(&ckt->x[j], tr->nn);
 	 tr->card = ckt->x[j].deck->card;
 	 tr->mult = get_mult(tr->card);
       }
@@ -686,71 +788,24 @@ static void add_devices(subckt_t *ckt)
 
       for (tr = tran; tr < tran + n; tr++)
 	 if (!tr->merged) add_transistor(tr);
+      for (tr = tran; tr < tran + n; tr++) free(tr->text);
       free(tran);
 
-      /* Loop through circuit capacitor devices */
-      for(j = 0; j < ckt->nc; j++) {
-	 if (add_library_device(ckt->c[j].deck->card->str,
-			ckt->c[j].rest->str, 2, ckt->c[j].nodes, ckt->c[j].rest,
-			get_mult(ckt->c[j].rest))) continue;
-	 asg_add_device(ckt->c[j].deck->card->str, "CAPC");
-	 asg_add_pin("1", node(ckt->c[j].nodes[0]));
-	 asg_add_pin("2", node(ckt->c[j].nodes[1]));
-	 add_index(ckt->c[j].deck->card->str);
-	 add_value(ckt->c[j].rest->str);
-	 add_mult(get_mult(ckt->c[j].rest), ckt->c[j].rest);
-      }
+      /* The other standard components */
 
-      /* Loop through circuit resistor devices */
+      for (j = 0; j < ckt->nc; j++)
+	 add_component(ckt->c[j].deck, ckt->c[j].rest, ckt->c[j].nodes, "CAPC", "1", "2");
       for (j = 0; j < ckt->nr; j++)
-      {
-	 if (add_library_device(ckt->r[j].deck->card->str,
-			ckt->r[j].rest->str, 2, ckt->r[j].nodes, ckt->r[j].rest,
-			get_mult(ckt->r[j].rest))) continue;
-	 asg_add_device(ckt->r[j].deck->card->str, "RESTR");
-	 asg_add_pin("1", node(ckt->r[j].nodes[0]));
-	 asg_add_pin("2", node(ckt->r[j].nodes[1]));
-	 add_index(ckt->r[j].deck->card->str);
-	 add_value(ckt->r[j].rest->str);
-	 add_mult(get_mult(ckt->r[j].rest), ckt->r[j].rest);
-      }
-
-      /* Loop through circuit inductor devices */
+	 add_component(ckt->r[j].deck, ckt->r[j].rest, ckt->r[j].nodes, "RESTR", "1", "2");
       for (j = 0; j < ckt->nl; j++)
-      {
-	 asg_add_device(ckt->l[j].deck->card->str, "INDR");
-	 asg_add_pin("1", node(ckt->l[j].nodes[0]));
-	 asg_add_pin("2", node(ckt->l[j].nodes[1]));
-	 add_index(ckt->l[j].deck->card->str);
-	 add_value(ckt->l[j].rest->str);
-      }
-
-      /* Loop through circuit voltage sources */
+	 add_component(ckt->l[j].deck, ckt->l[j].rest, ckt->l[j].nodes, "INDR", "1", "2");
       for (j = 0; j < ckt->nv; j++)
-      {
-	 asg_add_device(ckt->v[j].deck->card->str, "VAMP");
-	 asg_add_pin("P", node(ckt->v[j].nodes[0]));
-	 asg_add_pin("M", node(ckt->v[j].nodes[1]));
-	 add_index(ckt->v[j].deck->card->str);
-	 add_value(ckt->v[j].rest->str);
-      }
-
-      /* Loop through circuit current sources */
+	 add_component(ckt->v[j].deck, ckt->v[j].rest, ckt->v[j].nodes, "VAMP", "P", "M");
       for (j = 0; j < ckt->ni; j++)
-      {
-	 asg_add_device(ckt->i[j].deck->card->str, "IAMP");
-	 asg_add_pin("P", node(ckt->i[j].nodes[0]));
-	 asg_add_pin("M", node(ckt->i[j].nodes[1]));
-	 add_index(ckt->i[j].deck->card->str);
-	 add_value(ckt->i[j].rest->str);
-      }
+	 add_component(ckt->i[j].deck, ckt->i[j].rest, ckt->i[j].nodes, "IAMP", "P", "M");
 
-      /* Loop through circuit subcircuit calls */
-      for (j = 0; j < ckt->nx; j++)
-      {
-	 pm = find_pdk_device(&ckt->x[j]);
-	 if ((pm != NULL) && (pm->nodes < 3)) add_pdk_passive(&ckt->x[j], pm);
-      }
+      /* Subcircuit calls, including other devices with a symbol */
+      add_others(ckt);
       add_calls(ckt);
 }
 

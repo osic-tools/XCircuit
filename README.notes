@@ -16,12 +16,14 @@ ASG:
 Schematic Generation" (configure option --enable-asg), which draws a
 schematic from a SPICE netlist (menu "File->Import->Import SPICE Deck",
 or the command "xcircuit::page import spice <filename>").  Each
-subcircuit is drawn on its own page.  Load the libraries of the PDK first (for
-example, by sourcing its .xcircuitrc file), so that its devices are drawn
-with their own symbols; see asg/symbol.c.  See the comments at the top of
-asg/stack.c and asg/maze.c for the method.  Earlier versions used
-SPAR, written by Stephen Frezza (Gannon University), which is no longer
-part of the source.
+subcircuit is drawn on its own page.  Load the libraries of the PDK first
+(for example, by sourcing its .xcircuitrc file), so that its devices are
+drawn with their own symbols; see asg/symbol.c.  Otherwise, components
+that start with a standard SPICE letter are drawn with the symbols of
+AnalogLib3 and AnalogLib2, and all others as boxes.  See the comments at
+the top of asg/stack.c and asg/maze.c for the method.  Earlier versions
+used SPAR, written by Stephen Frezza (Gannon University), which is no
+longer part of the source.
 
 Toolscript:
 

@@ -63,7 +63,7 @@ extern colorindex *colorlist;
 extern short popups;
 extern int pressmode;
 extern xcWidget message2, top;
-extern char  _STR[150], _STR2[250];
+extern char  _STR[STRSIZE], _STR2[STRSIZE];
 extern short beeper;
 extern double saveratio;
 extern u_char texttype;

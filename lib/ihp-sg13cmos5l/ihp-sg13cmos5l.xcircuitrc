@@ -10,6 +10,8 @@ library make ngspice
 library 2 load ngspice
 library make ihp-sg13cmos5l_analog
 library 3 load sg13cmos5l_pr
+library make ihp-sg13cmos5l_digital
+library 4 load sg13cmos5l_stdcell
 #
 # Convert a length with an optional SPICE unit suffix, such as "0.28u" or
 # "2.8e-7", to microns.  Returns 0 for anything that is not a number.

@@ -63,7 +63,7 @@ enum { SUPPLY_NONE = 0, SUPPLY_LOW, SUPPLY_HIGH };
 
 /* Types of symbols in a library */
 
-enum { ASG_NONE = 0, ASG_NMOS, ASG_PMOS, ASG_BIPOLAR, ASG_OTHER };
+enum { ASG_NONE = 0, ASG_NMOS, ASG_PMOS, ASG_NPN, ASG_PNP, ASG_OTHER };
 
 /* Most parameters for one device */
 
@@ -157,7 +157,10 @@ extern void asg_finish_subckt(char *, int, char **);
 extern void asg_open_library(void);
 extern void asg_close_library(void);
 extern int asg_library_type(char *, int);
+extern int asg_library_multiplies(char *, int);
 extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
+extern int asg_add_generic_device(char *, int, char *, int, char **, int, char **,
+	char **);
 
 /* stack.c and maze.c */
 

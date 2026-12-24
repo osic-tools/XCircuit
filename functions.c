@@ -2984,7 +2984,7 @@ void TopDoLatex()
    polyptr framebox;
    XPoint origin;
    Boolean checklatex = FALSE;
-   char filename[100], extension[10], *dotptr;
+   char filename[STRSIZE + 8], extension[10], *dotptr;
 
    UDoLatex(areawin->topinstance, 0, NULL, 1.0, 1.0, 0, 0, &checklatex);
 
@@ -2997,15 +2997,20 @@ void TopDoLatex()
    /* Solved problems with incomplete paths, NULL file pointers,        */
    /* added tilde and variable expansion by Agustín Campeny, April 2020 */
 
-   sprintf(filename, "%s", xobjs.pagelist[areawin->page]->filename);
+   snprintf(filename, STRSIZE, "%s", xobjs.pagelist[areawin->page]->filename);
 
-   xc_tilde_expand(filename, 100);
-   while(xc_variable_expand(filename, 100));
+   xc_tilde_expand(filename, STRSIZE - 1);
+   while(xc_variable_expand(filename, STRSIZE - 1));
 
+   /* A dot in a directory name does not start an extension */
    dotptr = strrchr(filename, '.');
-   sprintf(extension, "%s", dotptr);
-   filename[dotptr - filename] = '\0';
-   sprintf(filename, "%s.tex", filename);
+   if ((dotptr != NULL) && (strchr(dotptr, '/') == NULL)) {
+      snprintf(extension, sizeof(extension), "%s", dotptr);
+      *dotptr = '\0';
+   }
+   else
+      strcpy(extension, ".ps");
+   strcat(filename, ".tex");
 
    f = fopen(filename, "w");
 
@@ -3014,7 +3019,7 @@ void TopDoLatex()
      return;
    }
 
-   *dotptr = '\0';
+   filename[strlen(filename) - 4] = '\0';	/* Without the ".tex" */
 
    fprintf(f, "%% XCircuit output \"%s.tex\" for LaTeX input from %s%s\n",
 		filename, filename, extension);

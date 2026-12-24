@@ -68,8 +68,8 @@ extern Display  *dpy;
 
 /*----------------------------------------------------------------------*/
 
-extern char _STR[150];
-extern char _STR2[250];
+extern char _STR[STRSIZE];
+extern char _STR2[STRSIZE];
 extern XCWindowData *areawin;
 extern Globaldata xobjs;
 extern Boolean load_in_progress;
@@ -3860,14 +3860,15 @@ char *parseinfo(objectptr cfrom, objectptr cthis, CalllistPtr clist,
 		     fnsh = strt + 1;
 		     while (*fnsh != '\0' && !isspace(*fnsh) && *fnsh != '"')
 			fnsh++; 
+		     if (fnsh - strt >= STRSIZE) fnsh = strt + STRSIZE - 1;
 		     strncpy(_STR, strt, (int)(fnsh - strt));
 		     _STR[(int)(fnsh - strt)] = '\0';
 		     free(snew);
 		     i = slen;
 
 		     /* Do variable and tilde expansion on the filename */
-		     xc_tilde_expand(_STR, 149);
-		     xc_variable_expand(_STR, 149);
+		     xc_tilde_expand(_STR, STRSIZE - 1);
+		     xc_variable_expand(_STR, STRSIZE - 1);
 
 		     /* Check if this file has been included already */
 		     if (include_once) {

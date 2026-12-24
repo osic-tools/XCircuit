@@ -64,7 +64,7 @@ extern int ReadSpice(FILE *);
 extern Tcl_Interp *xcinterp;
 #endif
 
-extern char _STR2[250], _STR[150];
+extern char _STR2[STRSIZE], _STR[STRSIZE];
 extern Globaldata xobjs;
 extern XCWindowData *areawin;
 extern fontinfo *fonts;
@@ -917,6 +917,7 @@ Boolean xc_tilde_expand(char *filename, int nchars)
 	 strcpy(expanded, username);
          strcat(expanded, sptr);
 	 strncpy(filename, expanded, nchars);
+	 filename[nchars] = '\0';
          free(expanded);
       }
       return True;
@@ -959,6 +960,7 @@ Boolean xc_variable_expand(char *filename, int nchars)
 	 *sptr = tmpchar;
 	 strcat(expanded, sptr);
 	 strncpy(filename, expanded, nchars);
+	 filename[nchars] = '\0';
          free(expanded);
       }
       else
@@ -969,18 +971,42 @@ Boolean xc_variable_expand(char *filename, int nchars)
 } 
 
 /*--------------------------------------------------------------*/
+/* Put together a directory (the first "dlen" characters of	*/
+/* "dir") and a filename, with room left over for a suffix.	*/
+/* Returns a pointer to where the filename starts.  "path" has	*/
+/* a size of PATHSIZE, and "name" is shorter than STRSIZE.	*/
+/*--------------------------------------------------------------*/
+
+#define PATHSIZE (2 * STRSIZE + 16)
+
+static char *makepath(char *path, char *dir, int dlen, char *name)
+{
+   char *nptr = path;
+
+   if (dlen >= STRSIZE) dlen = 0;	/* Not a usable directory */
+   if (dlen > 0) {
+      strncpy(path, dir, dlen);
+      nptr += dlen;
+      if (*(nptr - 1) != '/') *nptr++ = '/';
+   }
+   strcpy(nptr, name);
+   return nptr;
+}
+
+/*--------------------------------------------------------------*/
 /* Attempt to find a file and open it.				*/
 /*--------------------------------------------------------------*/
 
 FILE *fileopen(char *filename, char *suffix, char *name_return, int nchars)
 {
    FILE *file = NULL;
-   char inname[250], expname[250], *sptr, *cptr, *iptr, *froot;
+   char inname[PATHSIZE], expname[STRSIZE], *sptr, *cptr, *iptr, *froot;
    int slen;
 
-   sscanf(filename, "%249s", expname);
-   xc_tilde_expand(expname, 249);
-   while (xc_variable_expand(expname, 249));
+   expname[0] = '\0';
+   sscanf(filename, "%1023s", expname);
+   xc_tilde_expand(expname, STRSIZE - 1);
+   while (xc_variable_expand(expname, STRSIZE - 1));
 
    sptr = xobjs.filesearchpath;
    while (1) {
@@ -989,13 +1015,10 @@ FILE *fileopen(char *filename, char *suffix, char *name_return, int nchars)
 	 iptr = inname;
       }
       else {
-	 strcpy(inname, sptr);
 	 cptr = strchr(sptr, ':');
 	 slen = (cptr == NULL) ? strlen(sptr) : (int)(cptr - sptr);
+	 iptr = makepath(inname, sptr, slen, expname);
 	 sptr += (slen + ((cptr == NULL) ? 0 : 1));
-	 iptr = inname + slen;
-	 if (*(iptr - 1) != '/') strcpy(iptr++, "/");
-	 strcpy(iptr, expname);
       }
 
       /* Attempt to open the filename with a suffix */
@@ -1004,8 +1027,8 @@ FILE *fileopen(char *filename, char *suffix, char *name_return, int nchars)
       if (strrchr(froot, '.') == NULL) {
          if (suffix) {
 	    if (suffix[0] != '.')
-	       strncat(inname, ".", 249);
-            strncat(inname, suffix, 249);
+	       strcat(inname, ".");
+            strncat(inname, suffix, 8);
 	 }
          file = fopen(inname, "r");
       }
@@ -1022,7 +1045,10 @@ FILE *fileopen(char *filename, char *suffix, char *name_return, int nchars)
       else if (*sptr == '\0') break;
    } 
 
-   if (name_return) strncpy(name_return, inname, nchars);
+   if (name_return) {
+      strncpy(name_return, inname, nchars);
+      name_return[nchars] = '\0';
+   }
    return file;
 }
 
@@ -1032,7 +1058,7 @@ Boolean nextfilename()	/* extract next filename from _STR2 into _STR */
 {
    char *cptr, *slptr;
 
-   sprintf(_STR, "%.149s", _STR2);
+   strcpy(_STR, _STR2);
    if ((cptr = strrchr(_STR2, ',')) != NULL) {
       slptr = strrchr(_STR, '/');
       if (slptr == NULL || ((slptr - _STR) > (cptr - _STR2))) slptr = _STR - 1;
@@ -1220,13 +1246,14 @@ void cleanupaliases(short mode)
 FILE *libopen(char *libname, short mode, char *name_return, int nchars)
 {
    FILE *file = NULL;
-   char inname[1024], expname[150], *sptr, *cptr, *iptr;
+   char inname[PATHSIZE], expname[STRSIZE], *sptr, *cptr, *iptr;
    int slen;
    char *suffix = (mode == FONTENCODING) ? ".xfe" : ".lps";
 
-   sscanf(libname, "%149s", expname);
-   xc_tilde_expand(expname, 149);
-   while(xc_variable_expand(expname, 149));
+   expname[0] = '\0';
+   sscanf(libname, "%1023s", expname);
+   xc_tilde_expand(expname, STRSIZE - 1);
+   while(xc_variable_expand(expname, STRSIZE - 1));
 
    sptr = xobjs.libsearchpath;
    while (1) {
@@ -1238,18 +1265,8 @@ FILE *libopen(char *libname, short mode, char *name_return, int nchars)
       else {
 	 cptr = strchr(sptr, ':');
 	 slen = (cptr == NULL) ? strlen(sptr) : (int)(cptr - sptr);
-
-	 /* Ignore a directory which is too long, leaving room for the	*/
-	 /* filename and suffix.					*/
-	 if (slen < sizeof(inname) - sizeof(expname) - 8) {
-	    strncpy(inname, sptr, slen);
-	    iptr = inname + slen;
-	 }
-	 else
-	    iptr = inname;
+	 iptr = makepath(inname, sptr, slen, expname);
 	 sptr += (slen + ((cptr == NULL) ? 0 : 1));
-	 if ((iptr > inname) && (*(iptr - 1) != '/')) *iptr++ = '/';
-	 strcpy(iptr, expname);
       }
 
       /* Try to open the filename with a suffix if it doesn't have one */
@@ -1302,7 +1319,7 @@ FILE *libopen(char *libname, short mode, char *name_return, int nchars)
    
    if (name_return) {
       strncpy(name_return, inname, nchars);
-      name_return[nchars - 1] = '\0';
+      name_return[nchars] = '\0';
    }
    return file;
 }
@@ -1379,14 +1396,14 @@ void importfromlibrary(short mode, char *libname, char *objname)
 {
    FILE *ps;
    char temp[150], keyword[100];
-   char inname[150], *tptr;
+   char inname[STRSIZE], *tptr;
    objectptr *newobject;
    objlistptr redef;
    char saveversion[20];
    Boolean dependencies = False;
    TechPtr nsptr = NULL;
    
-   ps = libopen(libname, mode, inname, 149);
+   ps = libopen(libname, mode, inname, STRSIZE - 1);
    if (ps == NULL) {
       Fprintf(stderr, "Cannot open library %s for import.\n", libname);
       return;
@@ -1745,17 +1762,17 @@ Boolean loadlibrary(short mode)
 {
    FILE *ps;
    objinstptr saveinst;
-   char temp[150], keyword[30], percentc, inname[150];
+   char temp[150], keyword[30], percentc, inname[STRSIZE];
    TechPtr nsptr = NULL;
 
-   ps = libopen(_STR, mode, inname, 149);
+   ps = libopen(_STR, mode, inname, STRSIZE - 1);
 
    if ((ps == NULL) && (mode == FONTLIB)) {
       /* We automatically try looking in all the usual places plus a	*/
       /* subdirectory named "fonts".					*/
 
-      sprintf(temp, "fonts/%s", _STR);
-      ps = libopen(temp, mode, inname, 149);
+      snprintf(inname, STRSIZE, "fonts/%.1000s", _STR);
+      ps = libopen(inname, mode, inname, STRSIZE - 1);
    }
    if (ps == NULL) {
       Wprintf("Library not found.");
@@ -1929,7 +1946,7 @@ void importfile()
 #ifdef HAVE_CAIRO
 void importgraphic(void)
 {
-   char inname[250];
+   char inname[STRSIZE];
    FILE *spcfile;
 
    if (eventmode == CATALOG_MODE) {
@@ -1938,8 +1955,9 @@ void importgraphic(void)
    }
 
    if (!nextfilename()) {
-      xc_tilde_expand(_STR, 149);
-      sscanf(_STR, "%149s", inname);
+      xc_tilde_expand(_STR, STRSIZE - 1);
+      inname[0] = '\0';
+      sscanf(_STR, "%1023s", inname);
       if (!new_graphic(NULL, inname, 0, 0)) {
          Wprintf("Error:  Graphic file not found.");
 	 return;
@@ -2057,7 +2075,7 @@ typedef struct _connects {
 Boolean loadfile(short mode, int libnum)
 {
    FILE *ps;
-   char inname[150], temp[150], keyword[30], percentc, *pdchar;
+   char inname[STRSIZE], temp[STRSIZE], keyword[30], percentc, *pdchar;
    char teststr[50], teststr2[20], pagestr[100];
    short offx, offy, multipage, page, temppmode = 0;
    float tmpfl;
@@ -2074,7 +2092,7 @@ Boolean loadfile(short mode, int libnum)
    }
 
    /* Do tilde/variable expansions on filename and open */
-   ps = fileopen(_STR, "ps", inname, 149);
+   ps = fileopen(_STR, "ps", inname, STRSIZE - 1);
 
    /* Could possibly be a library file?				*/
    /* (Note---loadfile() has no problems loading libraries	*/
@@ -2144,9 +2162,9 @@ Boolean loadfile(short mode, int libnum)
          /* for the object name, but the full path for the filename.	*/
 
          if ((pdchar = strrchr(_STR, '/')) != NULL)
-            sprintf(topobject->name, "%s", pdchar + 1);
+            sprintf(topobject->name, "%.79s", pdchar + 1);
          else
-	    sprintf(topobject->name, "%s", _STR);
+	    sprintf(topobject->name, "%.79s", _STR);
 
          renamepage(areawin->page);
          printname(topobject);
@@ -2164,7 +2182,7 @@ Boolean loadfile(short mode, int libnum)
    pagesize.y = 792;
 
    for(;;) {
-      if (fgets(temp, 149, ps) == NULL) {
+      if (fgets(temp, STRSIZE - 1, ps) == NULL) {
 	 Wprintf("Error: EOF in or before prolog.");
 	 return False;
       }
@@ -5202,8 +5220,8 @@ void savelibpopup(xcWidget button, char *technology, caddr_t nulldata)
 
 void savelibrary(xcWidget w, char *technology)
 {
-   char outname[250];
-   sscanf(_STR2, "%249s", outname);
+   char outname[STRSIZE];
+   sscanf(_STR2, "%1023s", outname);
    savetechnology(technology, outname);
 }
 
@@ -5214,7 +5232,7 @@ void savelibrary(xcWidget w, char *technology)
 void savetechnology(char *technology, char *outname)
 {
    FILE *ps;
-   char *outptr, *validname, outfile[150];
+   char *outptr, *validname, outfile[STRSIZE + 8];
    objectptr *wroteobjs, libobjptr, *optr, depobj;
    genericptr *gptr;
    liblistptr spec;
@@ -5241,11 +5259,11 @@ void savetechnology(char *technology, char *outname)
       outptr = outname;
    else
       outptr++;
-   strcpy(outfile, outname);
+   snprintf(outfile, STRSIZE, "%s", outname);
    if (strchr(outptr, '.') == NULL) strcat(outfile, ".lps");
 
-   xc_tilde_expand(outfile, 149);
-   while(xc_variable_expand(outfile, 149));
+   xc_tilde_expand(outfile, STRSIZE - 1);
+   while(xc_variable_expand(outfile, STRSIZE - 1));
 
    if (nsptr != NULL && nsptr->filename != NULL) {
       // To be pedantic, we should probably check that the inodes of the
@@ -5617,7 +5635,7 @@ void output_graphic_data(FILE *ps, short *glist)
 void savefile(short mode) 
 {
    FILE *ps, *pro, *enc;
-   char outname[150], temp[150], prologue[150], *fname, *fptr, ascbuf[6];
+   char outname[STRSIZE + 8], temp[150], prologue[STRSIZE], *fname, *fptr, ascbuf[6];
    /* u_char decodebuf[6]; (jdk */
    short written, fontsused[256], i, page, curpage, multipage;
    short savepage, stcount, *pagelist, *glist;
@@ -5630,12 +5648,12 @@ void savefile(short mode)
    if (mode != ALL_PAGES) {
       /* doubly-protected file write: protect against errors during file write */
       fname = xobjs.pagelist[areawin->page]->filename;
-      sprintf(outname, "%s~", fname);
+      snprintf(outname, sizeof(outname), "%s~", fname);
       rename(fname, outname);
    }
    else {
       /* doubly-protected backup: protect against errors during file write */
-      sprintf(outname, "%sB", xobjs.tempfile);
+      snprintf(outname, sizeof(outname), "%sB", xobjs.tempfile);
       rename(xobjs.tempfile, outname);
       fname = xobjs.tempfile;
    }
@@ -5646,11 +5664,11 @@ void savefile(short mode)
       fptr = fname;
 
    if ((mode != ALL_PAGES) && (strchr(fptr, '.') == NULL))
-      sprintf(outname, "%s.ps", fname);
-   else sprintf(outname, "%s", fname);
+      snprintf(outname, sizeof(outname), "%s.ps", fname);
+   else snprintf(outname, sizeof(outname), "%s", fname);
 
-   xc_tilde_expand(outname, 149);
-   while(xc_variable_expand(outname, 149));
+   xc_tilde_expand(outname, STRSIZE - 1);
+   while(xc_variable_expand(outname, STRSIZE - 1));
 
    ps = fopen(outname, "wb");
    if (ps == NULL) {
@@ -5767,17 +5785,17 @@ void savefile(short mode)
 
    tmp_s = getenv((const char *)"XCIRCUIT_LIB_DIR");
    if (tmp_s != NULL) {
-      sprintf(prologue, "%s/%s", tmp_s, PROLOGUE_FILE);
+      snprintf(prologue, sizeof(prologue), "%s/%s", tmp_s, PROLOGUE_FILE);
       pro = fopen(prologue, "r");
    }
    else
       pro = NULL;
 
    if (pro == NULL) {
-      sprintf(prologue, "%s/%s", PROLOGUE_DIR, PROLOGUE_FILE);
+      snprintf(prologue, sizeof(prologue), "%s/%s", PROLOGUE_DIR, PROLOGUE_FILE);
       pro = fopen(prologue, "r");
       if (pro == NULL) {
-         sprintf(prologue, "%s", PROLOGUE_FILE);
+         snprintf(prologue, sizeof(prologue), "%s", PROLOGUE_FILE);
          pro = fopen(prologue, "r");
          if (pro == NULL) {
             Wprintf("Can't open prolog.");
@@ -5803,10 +5821,10 @@ void savefile(short mode)
    for (findex = 0; findex < fontcount; findex++) {
       if ((fontsused[findex] & 0xf80) == 0x400) {
 	 /* Cyrillic (ISO8859-5) */
-	 sprintf(prologue, "%s/%s", PROLOGUE_DIR, CYRILLIC_ENC_FILE);
+	 snprintf(prologue, sizeof(prologue), "%s/%s", PROLOGUE_DIR, CYRILLIC_ENC_FILE);
 	 pro = fopen(prologue, "r");
          if (pro == NULL) {
-            sprintf(prologue, "%s", CYRILLIC_ENC_FILE);
+            snprintf(prologue, sizeof(prologue), "%s", CYRILLIC_ENC_FILE);
             pro = fopen(prologue, "r");
             if (pro == NULL) {
                Wprintf("Warning:  Missing font encoding vectors.");
@@ -5823,10 +5841,10 @@ void savefile(short mode)
       }
       else if ((fontsused[findex] & 0xf80) == 0x180) {
 	 /* Eastern European (ISOLatin2) */
-	 sprintf(prologue, "%s/%s", PROLOGUE_DIR, ISOLATIN2_ENC_FILE);
+	 snprintf(prologue, sizeof(prologue), "%s/%s", PROLOGUE_DIR, ISOLATIN2_ENC_FILE);
 	 pro = fopen(prologue, "r");
          if (pro == NULL) {
-            sprintf(prologue, "%s", ISOLATIN2_ENC_FILE);
+            snprintf(prologue, sizeof(prologue), "%s", ISOLATIN2_ENC_FILE);
             pro = fopen(prologue, "r");
             if (pro == NULL) {
                Wprintf("Warning:  Missing font encoding vectors.");
@@ -5843,10 +5861,10 @@ void savefile(short mode)
       }
       else if ((fontsused[findex] & 0xf80) == 0x300) {
 	 /* Turkish (ISOLatin5) */
-	 sprintf(prologue, "%s/%s", PROLOGUE_DIR, ISOLATIN5_ENC_FILE);
+	 snprintf(prologue, sizeof(prologue), "%s/%s", PROLOGUE_DIR, ISOLATIN5_ENC_FILE);
 	 pro = fopen(prologue, "r");
          if (pro == NULL) {
-            sprintf(prologue, "%s", ISOLATIN5_ENC_FILE);
+            snprintf(prologue, sizeof(prologue), "%s", ISOLATIN5_ENC_FILE);
             pro = fopen(prologue, "r");
             if (pro == NULL) {
                Wprintf("Warning:  Missing font encoding vectors.");
@@ -6063,12 +6081,12 @@ void savefile(short mode)
 
    if (mode == ALL_PAGES) {
       /* Remove the temporary redundant backup */
-      sprintf(outname, "%sB", xobjs.tempfile);
+      snprintf(outname, sizeof(outname), "%sB", xobjs.tempfile);
       unlink(outname);
    }
    else if (!xobjs.retain_backup) {
       /* Remove the backup file */
-      sprintf(outname, "%s~", fname);
+      snprintf(outname, sizeof(outname), "%s~", fname);
       unlink(outname);
    }
 

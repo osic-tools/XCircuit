@@ -50,8 +50,8 @@ extern Globaldata xobjs;
 extern XCWindowData *areawin;
 extern xcWidget     menuwidgets[];
 extern xcWidget	  netbutton;
-extern char	  _STR[150];
-extern char	  _STR2[250];
+extern char	  _STR[STRSIZE];
+extern char	  _STR2[STRSIZE];
 extern colorindex *colorlist;
 
 /*-------------------------------------------------------------------------*/
