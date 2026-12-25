@@ -2090,11 +2090,53 @@ typedef struct _connects {
    connectptr next;
 } connects;
 
+/* Get the name from a line such as "% name is_symbol".  The name may	*/
+/* contain spaces.  "result" has room for 100 characters.		*/
+
+static void getlinkname(char *line, char *keyword, char *result)
+{
+   char *sptr = line, *eptr = strstr(line, keyword);
+   int len;
+
+   while ((*sptr == '%') || isspace(*sptr)) sptr++;
+   while ((eptr > sptr) && isspace(*(eptr - 1))) eptr--;
+   len = (eptr > sptr) ? (int)(eptr - sptr) : 0;
+   if (len > 99) len = 99;
+   strncpy(result, sptr, len);
+   result[len] = '\0';
+}
+
+/* Find the primary schematic for the secondary schematic on page	*/
+/* "spage".  A page with the same name may have been loaded already, so	*/
+/* prefer one which is marked in "loaded".  Don't return a page which is */
+/* itself a secondary schematic.					*/
+
+static objectptr findprimary(char *name, short spage, connectptr connlist,
+	char *loaded)
+{
+   objectptr pageobj, best = NULL;
+   connectptr conn;
+   int i;
+
+   for (i = 0; i < xobjs.pages; i++) {
+      if ((i == spage) || (xobjs.pagelist[i]->pageinst == NULL)) continue;
+      pageobj = xobjs.pagelist[i]->pageinst->thisobject;
+      if ((pageobj->schemtype != PRIMARY) || strcmp(name, pageobj->name)) continue;
+      for (conn = connlist; conn != NULL; conn = conn->next)
+	 if (conn->page == i) break;
+      if (conn != NULL) continue;
+      if (loaded[i]) return pageobj;
+      if (best == NULL) best = pageobj;
+   }
+   return best;
+}
+
 Boolean loadfile(short mode, int libnum)
 {
    FILE *ps;
    char inname[STRSIZE], temp[STRSIZE], keyword[30], percentc, *pdchar;
-   char teststr[50], teststr2[20], pagestr[100];
+   char teststr[50], teststr2[20], pagestr[100], linkname[100];
+   char loaded[256];		/* Pages loaded from this file */
    short offx, offy, multipage, page, temppmode = 0;
    float tmpfl;
    XPoint pagesize;
@@ -2251,6 +2293,7 @@ Boolean loadfile(short mode, int libnum)
    if (!strcmp(pdchar, "XCircuit"))
       skiptocomment(temp, 149, ps);
 
+   memset(loaded, 0, sizeof(loaded));
    for (page = 0; page < multipage; page++) {
       sprintf(pagestr, "%d", page + 1);
 
@@ -2354,20 +2397,20 @@ Boolean loadfile(short mode, int libnum)
 	    topobject->hidden = True;
 
 	 else if (strstr(temp, "is_symbol") != NULL) {
-	    sscanf(temp, "%*c %49s", teststr);
-	    checkschem(topobject, teststr);
+	    getlinkname(temp, "is_symbol", linkname);
+	    checkschem(topobject, linkname);
 	 }
          else if (strstr(temp, "is_primary") != NULL) {
 	   /* objectptr master; (jdk) */
 	    connects *newconn;
 
 	    /* Save information about master schematic and link at end of load */
-	    sscanf(temp, "%*c %49s", teststr);
+	    getlinkname(temp, "is_primary", linkname);
 	    newconn = (connects *)malloc(sizeof(connects));
 	    newconn->next = connlist;
 	    connlist = newconn;
 	    newconn->page = areawin->page;
-	    newconn->master = strdup(teststr);
+	    newconn->master = strdup(linkname);
          }  
 
 	 else if (strstr(temp, "gridspace"))
@@ -2518,6 +2561,9 @@ Boolean loadfile(short mode, int libnum)
          renamepage(areawin->page);
       }
 
+      if ((areawin->page >= 0) && (areawin->page < (int)sizeof(loaded)))
+	 loaded[areawin->page] = TRUE;
+
       /* set object position to fit to window separately for each page */
       calcbbox(areawin->topinstance);
       centerview(areawin->topinstance);
@@ -2536,7 +2582,8 @@ Boolean loadfile(short mode, int libnum)
    /* Connect master->slave schematics */
    while (connlist != NULL) {
       connects *thisconn = connlist;
-      objectptr master = NameToPageObject(thisconn->master, NULL, NULL);
+      objectptr master = findprimary(thisconn->master, thisconn->page,
+		connlist, loaded);
       if (master) {
 	 xobjs.pagelist[thisconn->page]->pageinst->thisobject->symschem = master;
 	 xobjs.pagelist[thisconn->page]->pageinst->thisobject->schemtype = SECONDARY;
@@ -7097,6 +7144,19 @@ void printobjects(FILE *ps, objectptr localdata, objectptr **wrotelist,
 }
 
 /*--------------------------------------------------------------*/
+/* Print a page name without spaces, which are not allowed in	*/
+/* the "%%Page:" line.						*/
+/*--------------------------------------------------------------*/
+
+static void printpagename(FILE *ps, char *name)
+{
+   char *sptr;
+
+   for (sptr = name; *sptr != '\0'; sptr++)
+      fputc(isspace(*sptr) ? '_' : *sptr, ps);
+}
+
+/*--------------------------------------------------------------*/
 /* Print a page header followed by everything in the page.	*/
 /* this routine assumes that all objects used by the page have	*/
 /* already been handled and written to the output.		*/
@@ -7185,7 +7245,13 @@ void printpageobject(FILE *ps, objectptr localdata, short page, short mpage)
    /* as "Page n" or "Page_n", just do the normal page numbering.  Otherwise,	*/
    /* write out the page label explicitly.					*/
 
-   if ((rootptr == NULL) || (!strcmp(rootptr, localdata->name))
+   if (has_secondary(localdata)) {
+      /* The name is always needed to link to this page */
+      fprintf(ps, "%%%%Page: ");
+      printpagename(ps, localdata->name);
+      fprintf(ps, " %d\n", page);
+   }
+   else if ((rootptr == NULL) || (!strcmp(rootptr, localdata->name))
 		|| (strchr(localdata->name, ' ') != NULL)
 		|| (strstr(localdata->name, "Page_") != NULL))
       fprintf (ps, "%%%%Page: %d %d\n", page, page);
@@ -7224,8 +7290,11 @@ void printpageobject(FILE *ps, objectptr localdata, short page, short mpage)
    if (localdata->symschem != NULL) {
       if (is_page(localdata->symschem) == -1)
          fprintf(ps, "%% %s is_symbol\n", localdata->symschem->name);
-      else if (localdata->schemtype == SECONDARY)
-         fprintf(ps, "%% %s is_primary\n", localdata->symschem->name);
+      else if (localdata->schemtype == SECONDARY) {
+	 fprintf(ps, "%% ");
+	 printpagename(ps, localdata->symschem->name);
+	 fprintf(ps, " is_primary\n");
+      }
       else
 	 Wprintf("Something is wrong. . . schematic \"%s\" is connected to"
 			" schematic \"%s\" but is not declared secondary.\n",

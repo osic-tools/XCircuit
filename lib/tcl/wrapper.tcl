@@ -136,8 +136,14 @@ proc xcircuit::new_window { name } {
 
   # Here are some extra key functions that come with the TCL wrapper
 
-  bind $drawing <Key-Next> {catch {page [expr {[page] + 1}]}}
-  bind $drawing <Key-Prior> {catch {page [expr {[page] - 1}]}}
+  # Page Down and Page Up follow the selected nets through the sheets of a
+  # schematic;  otherwise, they go to the next and previous page.  With the
+  # Control key, they go to the next and previous sheet of the schematic.
+
+  bind $drawing <Key-Next> {xcircuit::turnpage next 1}
+  bind $drawing <Key-Prior> {xcircuit::turnpage previous -1}
+  bind $drawing <Control-Key-Next> {xcircuit::turnsheet next}
+  bind $drawing <Control-Key-Prior> {xcircuit::turnsheet previous}
   bind $drawing <Control-Key-p> {xcircuit::prompteditparams}
 
   xcircuit::keybind <Key-bracketleft> {if {[select get] == {}} \
@@ -646,6 +652,38 @@ proc xcircuit::pageupdate { {subcommand "none"} } {
         }
      }
   }
+}
+
+#----------------------------------------------------------------------
+# Go to the next or previous sheet having any of the selected nets or,
+# if that does not apply, to the next or previous page.  The commands
+# are run at the top level because the callbacks which update the GUI
+# (see above and below) ignore commands run from inside a procedure.
+#----------------------------------------------------------------------
+
+proc xcircuit::turnpage {direction offset} {
+   if {[catch {uplevel #0 [list xcircuit::netlist $direction selected]} \
+		result] || $result == {}} {
+      catch {uplevel #0 [list xcircuit::page \
+		[expr {[xcircuit::page] + $offset}]]}
+   }
+}
+
+#----------------------------------------------------------------------
+# Go to the next or previous sheet of the current schematic ("sheet") or
+# of the selected nets ("selected").
+#----------------------------------------------------------------------
+
+proc xcircuit::turnsheet {direction {what sheet}} {
+   if {[catch {uplevel #0 [list xcircuit::netlist $direction $what]} \
+		result] || $result == {}} {
+      if {$what == "selected"} {
+	 xcircuit::print message "Select a net of a schematic with more\
+		than one sheet."
+      } else {
+	 xcircuit::print message "This schematic has only one sheet."
+      }
+   }
 }
 
 #----------------------------------------------------------------------
@@ -3066,6 +3104,15 @@ proc xcircuit::makemenus {window} {
 	{xcircuit::netlist autonumber}
    $m add command -label "Un-number Components" -command \
 	{xcircuit::netlist autonumber -forget}
+   $m add separator
+   $m add command -label "Next Sheet" -accelerator "Ctrl+PgDn" \
+	-command {xcircuit::turnsheet next}
+   $m add command -label "Previous Sheet" -accelerator "Ctrl+PgUp" \
+	-command {xcircuit::turnsheet previous}
+   $m add command -label "Next Sheet With Selected Net" -accelerator "PgDn" \
+	-command {xcircuit::turnsheet next selected}
+   $m add command -label "Previous Sheet With Selected Net" \
+	-accelerator "PgUp" -command {xcircuit::turnsheet previous selected}
    $m add separator
    $m add check -label "SPICE .end statement" -variable XCOps(spiceend) \
 	-onvalue true -offvalue false

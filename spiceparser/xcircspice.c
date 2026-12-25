@@ -13,7 +13,9 @@
 #include "scanner.h"
 #include "netlist_spice.h"
 
+#ifdef TCL_WRAPPER
 #define fprintf tcl_printf
+#endif
 
 /*--------------------------------------------------------------*/
 /* Get the node name from a node structure			*/
@@ -470,7 +472,7 @@ typedef struct cell_st {
 } cell_t;
 
 extern char *asg_make_symbol(char *, int, char **, char *);
-extern void asg_forget_symbols(void);
+extern void asg_finish_import(void);
 extern int asg_supply_net(char *);
 extern char *asg_find_symbol(char *);
 extern int asg_new_page(int, int);
@@ -1191,7 +1193,7 @@ void generate_asg(spice_t *spice)
     else if (last == NULL)
 	fprintf(stderr, "No devices found in the SPICE file.\n");
     free_cells();
-    asg_forget_symbols();
+    asg_finish_import();
     asg_close_library();
 }
 

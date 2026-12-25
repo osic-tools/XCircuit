@@ -666,6 +666,7 @@ extern labelptr NetToLabel(int, objectptr);
 extern void NameToPosition(objinstptr, labelptr, XPoint *);
 extern XPoint *NetToPosition(int, objectptr);
 extern int getsubnet(int, objectptr);
+extern int tracesheet(int, Boolean);
 extern void invalidate_netlist(objectptr);
 extern void remove_netlist_element(objectptr, genericptr);
 extern int updatenets(objinstptr, Boolean);
@@ -881,6 +882,9 @@ extern Boolean render_client(XEvent *);
 
 /* from schema.c: */
 
+extern objectptr next_secondary(objectptr, int *);
+extern Boolean has_secondary(objectptr);
+extern char *GetCanonicalName(char *);
 extern objectptr NameToPageObject(char *, objinstptr *, int *);
 extern objectptr NameToObject(char *, objinstptr *, Boolean);
 extern int checkpagename(objectptr);

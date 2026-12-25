@@ -496,6 +496,10 @@ void resetbutton(xcWidget button, pointertype pageno, caddr_t calldata)
       Wprintf("Schematic association to object %s", pageobj->symschem->name);
       return;
    }
+   if (has_secondary(pageobj)) {
+      Wprintf("Page has secondary schematics which must be disconnected first.");
+      return;
+   }
 
    sprintf(pageobj->name, "Page %d", page + 1);
    xobjs.pagelist[page]->filename = (char *)realloc(xobjs.pagelist[page]->filename,

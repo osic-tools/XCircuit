@@ -12,8 +12,8 @@ not be of interest to anyone.
 
 ASG:
 
-   XCircuit can be compiled with the ASG package, or "Automatic
-Schematic Generation" (configure option --enable-asg), which draws a
+   XCircuit is compiled with the ASG package, or "Automatic Schematic
+Generation" (unless configured with option --disable-asg), which draws a
 schematic from a SPICE netlist (menu "File->Import->Import SPICE Deck",
 or the command "xcircuit::page import spice <filename>").  Each
 subcircuit is drawn on its own page.  Load the libraries of the PDK first

@@ -1404,12 +1404,12 @@ int xctcl_symschem(ClientData clientData, Tcl_Interp *interp,
 	 /* on the right view.						*/
 
 	 if (topobject->schemtype == PRIMARY || topobject->schemtype == SECONDARY) {
-	    if (!strncmp(Tcl_GetString(objv[0]), "sym", 3)) {
+	    if (!strncmp(GetCanonicalName(Tcl_GetString(objv[0])), "sym", 3)) {
 	       swapschem(0, -1, NULL);
 	    }
 	 }
 	 else {
-	    if (!strncmp(Tcl_GetString(objv[0]), "sch", 3)) {
+	    if (!strncmp(GetCanonicalName(Tcl_GetString(objv[0])), "sch", 3)) {
 	       swapschem(0, -1, NULL);
 	    }
 	 }
@@ -1463,12 +1463,12 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
    static char *subCmds[] = {
       "write", "highlight", "unhighlight", "goto", "get", "select", "parse",
       "position", "make", "connect", "unconnect", "autonumber", "ratsnest",
-      "update", NULL
+      "update", "next", "previous", NULL
    };
    enum SubIdx {
       WriteIdx, HighLightIdx, UnHighLightIdx, GoToIdx, GetIdx, SelectIdx,
 	ParseIdx, PositionIdx, MakeIdx, ConnectIdx, UnConnectIdx,
-	AutoNumberIdx, RatsNestIdx, UpdateIdx
+	AutoNumberIdx, RatsNestIdx, UpdateIdx, NextIdx, PreviousIdx
    };
 
    if (objc == 1) {
@@ -1501,6 +1501,10 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	 /* Specifically avoid calling updatenets() */
 	 if ((topobject->labels != NULL) || (topobject->polygons != NULL))
 	    valid = True;
+	 break;
+      case NextIdx: case PreviousIdx:
+	 /* These update the netlist only if needed */
+	 valid = True;
 	 break;
    }
 
@@ -1616,7 +1620,9 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	     /* If the current object is a symbol that has a schematic,	*/
 	     /* go to the schematic.					*/
 
-	     if (topobject->schemtype != PRIMARY && topobject->symschem != NULL)
+	     if (topobject->schemtype != PRIMARY &&
+			topobject->schemtype != SECONDARY &&
+			topobject->symschem != NULL)
 		swapschem(0, -1, NULL);
 	 }
 	 else {
@@ -1924,7 +1930,9 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	       slave = NameToPageObject(Tcl_GetString(objv[2]), NULL, &spage);
 	    }
 	    else {
-	       if (spage >= xobjs.pages) {
+	       spage--;		/* Page numbers start from 1 */
+	       if ((spage < 0) || (spage >= xobjs.pages) ||
+			(xobjs.pagelist[spage]->pageinst == NULL)) {
 		  Tcl_SetResult(interp, "Bad page number for secondary schematic", NULL);
 		  return TCL_ERROR;
 	       }
@@ -1962,7 +1970,9 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	       slave = NameToPageObject(Tcl_GetString(objv[3]), NULL, &spage);
 	    }
 	    else {
-	       if (spage >= xobjs.pages) {
+	       spage--;		/* Page numbers start from 1 */
+	       if ((spage < 0) || (spage >= xobjs.pages) ||
+			(xobjs.pagelist[spage]->pageinst == NULL)) {
 		  Tcl_SetResult(interp, "Bad page number for secondary schematic", NULL);
 		  return TCL_ERROR;
 	       }
@@ -1987,11 +1997,12 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	 else
 	    mpage--;
 
-	 if ((mpage >= xobjs.pages) || (xobjs.pagelist[mpage]->pageinst == NULL)) {
+	 if ((mpage < 0) || (mpage >= xobjs.pages) ||
+		(xobjs.pagelist[mpage]->pageinst == NULL)) {
 	    Tcl_SetResult(interp, "Bad page number for master schematic", NULL);
 	    return TCL_ERROR;
 	 }
-	 else if (mpage == areawin->page) {
+	 else if (mpage == spage) {
 	    Tcl_SetResult(interp, "Attempt to specify schematic "
 				"as its own master", NULL);
 	    return TCL_ERROR;
@@ -2009,8 +2020,24 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	    return TCL_ERROR;
 	 }
 
+	 /* Several pages may share one primary schematic, but a secondary	*/
+	 /* schematic cannot be the primary of another one.			*/
+
+	 if (master->schemtype == SECONDARY) master = master->symschem;
+	 if ((master == slave) || has_secondary(slave)) {
+	    Tcl_SetResult(interp, "Page is already a primary schematic", NULL);
+	    return TCL_ERROR;
+	 }
+	 if ((slave->schemtype != SECONDARY) && (slave->symschem != NULL)) {
+	    Tcl_SetResult(interp, "Secondary schematic is associated with a "
+				"symbol, and must be disassociated first", NULL);
+	    return TCL_ERROR;
+	 }
+
+	 destroynets(slave);
 	 slave->schemtype = SECONDARY;
 	 slave->symschem = master;
+	 destroynets(master);
 	 break;
 
       case UnHighLightIdx:	/* remove network connectivity highlight */
@@ -2188,6 +2215,26 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
       case RatsNestIdx:
 	 /* Experimental netlist stuff! */
 	 ratsnest(areawin->topinstance);
+	 break;
+
+      case NextIdx:		/* go to the next or previous sheet of the  */
+      case PreviousIdx:		/* schematic, or of the selected nets.	    */
+	 if ((objc > 3) || ((objc == 3) &&
+			strcmp(Tcl_GetString(objv[2]), "sheet") &&
+			strcmp(Tcl_GetString(objv[2]), "selected"))) {
+	    Tcl_WrongNumArgs(interp, 2, objv, "[sheet|selected]");
+	    return TCL_ERROR;
+	 }
+
+	 /* Return the page number, or nothing if there is only one	*/
+	 /* sheet or (with "selected") if no net is selected.		*/
+
+	 mpage = tracesheet((idx == NextIdx) ? 1 : -1, (objc == 3) &&
+			!strcmp(Tcl_GetString(objv[2]), "selected"));
+	 if (mpage >= 0)
+	    Tcl_SetObjResult(interp, Tcl_NewIntObj(mpage + 1));
+	 else
+	    Tcl_ResetResult(interp);
 	 break;
    }
    return XcTagCallback(interp, objc, objv);

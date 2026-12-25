@@ -16,4 +16,4 @@ SUBLIB =
 noinst_LIBRARIES = libasg.a
 
 libasg_a_SOURCES = \
-   asg.c symbol.c stack.c flow.c maze.c
+   asg.c symbol.c stack.c flow.c maze.c split.c

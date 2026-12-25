@@ -31,7 +31,6 @@ asg_part *asg_parts = NULL;		/* Last one first */
 asg_net *asg_nets = NULL;
 
 static int asg_nparts = 0;
-static int asg_dropped = 0;		/* Devices that did not fit */
 static asg_part *asg_current = NULL;	/* Device being described */
 
 void asg_free_wires(asg_net *n)
@@ -86,7 +85,7 @@ void asg_clear(void)
 	free(n->name);
 	free(n);
     }
-    asg_nparts = asg_dropped = 0;
+    asg_nparts = 0;
     asg_current = NULL;
 }
 
@@ -162,10 +161,6 @@ void asg_add_device(char *name, char *type)
     objectptr obj;
 
     asg_current = NULL;
-    if (asg_nparts >= ASG_MAX_PARTS) {
-	asg_dropped++;
-	return;
-    }
     m = (asg_part *)calloc(1, sizeof(asg_part));
     m->name = strdup(name);
     m->type = strdup(type);
@@ -892,15 +887,6 @@ int asg_is_directed(asg_part *m)
     return TRUE;
 }
 
-/* Done at the end of an import */
-
-void asg_forget_symbols(void)
-{
-    while (asg_nundirected > 0) free(asg_undirected[--asg_nundirected]);
-    if (asg_undirected != NULL) free(asg_undirected);
-    asg_undirected = NULL;
-}
-
 /* Find how far the text of a symbol goes beyond its box, for symbols	*/
 /* from other libraries than asg_spice.  Returns FALSE if		*/
 /* asg_param_length() should be used.					*/
@@ -1374,9 +1360,13 @@ char *asg_find_symbol(char *name)
 /* Go to the first blank page, or a new one if there are none, unless	*/
 /* "current" is TRUE.  "reserved" is a page to leave alone.		*/
 
+static int asg_start_page = -1;	/* Page for the top level */
+
 int asg_new_page(int current, int reserved)
 {
     int i;
+
+    if (current) asg_start_page = areawin->page;
 
     if (current == FALSE) {
 	for (i = 0; i < xobjs.pages; i++) {
@@ -1391,9 +1381,52 @@ int asg_new_page(int current, int reserved)
     return areawin->page;
 }
 
+/* All pages that were drawn */
+
+static short *asg_pages = NULL;
+static int asg_npages = 0;
+
+/* Set the view of the current page */
+
+static void asg_finish_page(void)
+{
+    int i;
+
+    calcbbox(areawin->topinstance);
+    centerview(areawin->topinstance);
+
+    for (i = 0; i < asg_npages; i++)
+	if (asg_pages[i] == areawin->page) return;
+    asg_pages = (short *)realloc(asg_pages, (asg_npages + 1) * sizeof(short));
+    asg_pages[asg_npages++] = areawin->page;
+}
+
 void asg_goto_page(int page)
 {
     if (page != areawin->page) newpage((short)page);
+}
+
+/* Done at the end of an import.  If there are several pages, then they	*/
+/* can't be saved as an encapsulated drawing, so scale each one to fit	*/
+/* the paper.								*/
+
+void asg_finish_import(void)
+{
+    int i, page = areawin->page;
+
+    for (i = 0; (asg_npages > 1) && (i < asg_npages); i++) {
+	asg_goto_page(asg_pages[i]);
+	xobjs.pagelist[asg_pages[i]]->pmode = 3;	/* Full page, auto-fit */
+	autoscale(asg_pages[i]);
+    }
+    asg_goto_page(page);
+    if (asg_pages != NULL) free(asg_pages);
+    asg_pages = NULL;
+    asg_npages = 0;
+
+    while (asg_nundirected > 0) free(asg_undirected[--asg_nundirected]);
+    if (asg_undirected != NULL) free(asg_undirected);
+    asg_undirected = NULL;
 }
 
 /*----------------------------------------------------------------------*/
@@ -1616,20 +1649,15 @@ static int asg_cut_wires(void)
     return ncut;
 }
 
-/* Place and route the current parts, and draw them on the current page */
+/* Place and route the current parts, and draw them on the current page. */
+/* Returns FALSE and draws nothing if they do not fit.			*/
 
-void asg_route_page(void)
+static Boolean asg_route_sheet(void)
 {
     asg_part *m;
     asg_net *n;
     objectptr page = areawin->topinstance->thisobject;
     int routed = 0, total = 0, i, fits;
-
-    if (asg_dropped > 0)
-	Fprintf(stderr, "Warning:  Page is INCOMPLETE:  %d of its %d parts do not "
-		"fit on one page.\n", asg_dropped, asg_dropped + asg_nparts);
-    asg_dropped = 0;
-    if (asg_parts == NULL) return;
 
     asg_place();
     for (i = 0; ; i++) {
@@ -1649,11 +1677,7 @@ void asg_route_page(void)
 	i = CUT_ROUNDS;
     }
     asg_place_done();
-    if (fits == FALSE) {
-	Fprintf(stderr, "SPICE import failed:  the drawing is too large for "
-		"one page.\n");
-	return;
-    }
+    if (fits == FALSE) return FALSE;
 
     for (m = asg_parts; m != NULL; m = m->next) asg_draw_module(areawin, m);
     asg_label_nets(areawin, asg_nets);
@@ -1665,9 +1689,132 @@ void asg_route_page(void)
     }
     Fprintf(stderr, "%d of %d nets routed, others connected by name\n",
 		routed, total);
-    calcbbox(areawin->topinstance);
-    centerview(areawin->topinstance);
+    asg_finish_page();
     incr_changes(page);
+    return TRUE;
+}
+
+/*----------------------------------------------------------------------*/
+/* A circuit which is too large for one page is divided over several.	*/
+/* The first is the primary schematic, and the others are secondary	*/
+/* schematics.  Nets that go from one page to another are connected by	*/
+/* having the same name.						*/
+/*----------------------------------------------------------------------*/
+
+typedef struct asg_sheet_s {
+    asg_part *parts;
+    asg_net *nets;
+    int nparts;
+    struct asg_sheet_s *next;
+} asg_sheet;
+
+/* Divide the current parts, with no more than "limit" on each page.	*/
+/* The new pages are put in front of "next".				*/
+
+static asg_sheet *asg_divide(int limit, asg_sheet *next)
+{
+    asg_sheet *sheets, *sp;
+    asg_part *m, *nextpart, **lastpart;
+    asg_net *n, *part;
+    asg_pin *t, *nextpin, **lastpin;
+    int i, nsheets;
+
+    nsheets = asg_split_parts(limit);
+    for (i = nsheets - 1; i >= 0; i--) {
+	sp = (asg_sheet *)calloc(1, sizeof(asg_sheet));
+	sp->next = next;
+	next = sheets = sp;
+
+	/* Count the parts, and make a new net for each one on this page */
+
+	for (m = asg_parts; m != NULL; m = m->next)
+	    if (m->sheet == i) sp->nparts++;
+	for (n = asg_nets; n != NULL; n = n->next) {
+	    part = NULL;
+	    for (t = n->pins; t != NULL; t = t->netnext) {
+		if (t->part->sheet != i) continue;
+		if (part == NULL) {
+		    part = (asg_net *)calloc(1, sizeof(asg_net));
+		    part->name = strdup(n->name);
+		    part->next = sp->nets;
+		    sp->nets = part;
+		}
+		t->net = part;
+	    }
+	}
+    }
+
+    /* Now that all pins point to their new nets, make the new lists */
+
+    for (n = asg_nets; n != NULL; n = n->next)
+	for (t = n->pins; t != NULL; t = nextpin) {
+	    nextpin = t->netnext;
+	    t->netnext = NULL;
+	    for (lastpin = &t->net->pins; *lastpin != NULL;
+			lastpin = &(*lastpin)->netnext);
+	    *lastpin = t;
+	}
+    for (m = asg_parts; m != NULL; m = nextpart) {
+	nextpart = m->next;
+	m->next = NULL;
+	for (sp = sheets, i = 0; i < m->sheet; i++) sp = sp->next;
+	for (lastpart = &sp->parts; *lastpart != NULL;
+		lastpart = &(*lastpart)->next);
+	*lastpart = m;
+    }
+    asg_parts = NULL;		/* These belong to the new pages now */
+    for (n = asg_nets; n != NULL; n = n->next) n->pins = NULL;
+    asg_clear();
+    return sheets;
+}
+
+/* Draw the current circuit, starting on the current page */
+
+void asg_route_page(void)
+{
+    asg_sheet *sheets, *sp;
+    objectptr primary = areawin->topinstance->thisobject, page;
+    int first = areawin->page, count = 0, pages, limit;
+
+    if (asg_parts == NULL) return;
+    sheets = (asg_sheet *)calloc(1, sizeof(asg_sheet));
+    sheets->parts = asg_parts;
+    sheets->nets = asg_nets;
+    sheets->nparts = asg_nparts;
+
+    while ((sp = sheets) != NULL) {
+	asg_parts = sp->parts;
+	asg_nets = sp->nets;
+	asg_nparts = sp->nparts;
+	sheets = sp->next;
+	limit = 0;
+	if (sp->nparts > ASG_MAX_PARTS) {
+	    /* Pages should have about the same number of parts */
+	    pages = (sp->nparts + ASG_SPLIT_PARTS - 1) / ASG_SPLIT_PARTS;
+	    limit = sp->nparts / pages;
+	    limit = MIN(limit + limit / 8 + 1, ASG_MAX_PARTS);
+	}
+	else {
+	    if (count > 0) asg_new_page(FALSE, asg_start_page);
+	    if (asg_route_sheet() == FALSE) {
+		if (sp->nparts > 1) limit = (sp->nparts + 1) / 2;
+		else Fprintf(stderr, "SPICE import failed:  %s is too large for "
+			"a page.\n", asg_parts->name);
+	    }
+	    else if (count++ > 0) {
+		page = areawin->topinstance->thisobject;
+		page->schemtype = SECONDARY;
+		page->symschem = primary;
+	    }
+	}
+	if (limit > 0) sheets = asg_divide(limit, sheets);
+	else asg_clear();
+	free(sp);
+    }
+    if (count > 1) {
+	Fprintf(stderr, "Circuit is divided over %d pages\n", count);
+	asg_goto_page(first);
+    }
 }
 
 
@@ -1693,14 +1840,17 @@ static Boolean asg_pin_on_page(objectptr page, char *name)
 
 static void asg_add_missing_ports(objectptr page, int npins, char **pins)
 {
-    int i, x, y, wx[2], wy[2], type;
-    objectptr sobj;
+    int i, x, y, wx[2], wy[2], type, pageno;
+    objectptr sobj, sheet;
     objinstptr *newinst;
 
     x = 16 * (page->bbox.lowerleft.x / 16) - 96;
     y = 16 * ((page->bbox.lowerleft.y + page->bbox.height) / 16);
     for (i = 0; i < npins; i++) {
-	if (asg_pin_on_page(page, pins[i])) continue;
+	pageno = -1;
+	for (sheet = page; sheet != NULL; sheet = next_secondary(page, &pageno))
+	    if (asg_pin_on_page(sheet, pins[i])) break;
+	if (sheet != NULL) continue;
 	type = asg_supply_net(pins[i]);
 	sobj = (type == 0) ? NULL :
 		NameToObject((type == SUPPLY_HIGH) ? "SUPPLY" : "GROUND", NULL, FALSE);
@@ -1721,8 +1871,9 @@ void asg_finish_subckt(char *symname, int npins, char **pins)
 {
     objectptr page = areawin->topinstance->thisobject;
     objectptr sym = NameToObject(symname, NULL, FALSE);
+    objectptr sheet;
     labelptr lab;
-    int x, y;
+    int x, y, pageno = -1;
 
     asg_add_missing_ports(page, npins, pins);
     calcbbox(areawin->topinstance);
@@ -1733,9 +1884,16 @@ void asg_finish_subckt(char *symname, int npins, char **pins)
     asg_add_pin_text(lab, "", npins, pins);
     asg_symbol_label(page, INFO, x, y - 96, NOTLEFT, "spice-1:.ends");
     if ((sym != NULL) && (page->symschem == NULL)) schemassoc(page, sym);
-    calcbbox(areawin->topinstance);
-    centerview(areawin->topinstance);
+    asg_finish_page();
     incr_changes(page);
+
+    /* Name the other pages after the first */
+
+    for (x = 2; (sheet = next_secondary(page, &pageno)) != NULL; x++) {
+	sprintf(sheet->name, "%.70s_%d", page->name, x);
+	while (checkpagename(sheet) < 0);
+	renamepage(pageno);
+    }
 }
 
 #endif /* ASG */

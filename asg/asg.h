@@ -45,9 +45,11 @@
 
 #define ASG_GRID 16
 
-/* Most devices to put on one page */
+/* Most devices to put on one page, and how many to aim for if the	*/
+/* circuit is divided over several					*/
 
 #define ASG_MAX_PARTS 256
+#define ASG_SPLIT_PARTS 220
 
 /* Sides of a part, going clockwise */
 
@@ -98,6 +100,7 @@ struct asg_part_s {
     int index;			/* Used by the placement */
     int flow;			/* Placed by signal flow */
     int flow_index;
+    int sheet;			/* Page, if the circuit takes more than one */
     int x, y;			/* Lower left corner */
     int w, h;
     int org_x, org_y;		/* Object origin, from the corner */
@@ -157,7 +160,7 @@ extern void asg_free_wires(asg_net *);
 extern void asg_add_segment(asg_net *, int, int, int, int);
 extern void asg_clean_wires(asg_net *);
 extern char *asg_make_symbol(char *, int, char **, char *);
-extern void asg_forget_symbols(void);
+extern void asg_finish_import(void);
 extern char *asg_find_symbol(char *);
 extern int asg_new_page(int, int);
 extern void asg_goto_page(int);
@@ -174,6 +177,10 @@ extern int asg_library_direction(char *, int, int);
 extern int asg_add_library_device(char *, char *, int, char **, int, char **, char **);
 extern int asg_add_generic_device(char *, int, char *, int, char **, int, char **,
 	char **);
+
+/* split.c */
+
+extern int asg_split_parts(int);
 
 /* flow.c */
 
