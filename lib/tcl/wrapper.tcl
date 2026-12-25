@@ -1902,6 +1902,18 @@ proc xcircuit::promptimportspice {} {
 
 #----------------------------------------------------------------------
 
+proc xcircuit::promptimportxschem {} {
+   .filelist.bbar.okay configure -command \
+	{xcircuit::page import xschem \
+	[.filelist.textent.txt get]; wm withdraw .filelist}
+   .filelist.listwin.win configure -data "sch sym"
+   .filelist.textent.title.field configure -text "Select xschem file to import:"
+   .filelist.textent.txt delete 0 end
+   xcircuit::popupfilelist
+}
+
+#----------------------------------------------------------------------
+
 proc xcircuit::promptimportfile {} {
    .filelist.bbar.okay configure -command \
 	{xcircuit::page import xcircuit \
@@ -2602,6 +2614,8 @@ proc xcircuit::makemenus {window} {
       $m2 add command -label "Import SPICE Deck" -command \
 	{xcircuit::promptimportspice}
    }
+   $m2 add command -label "Import xschem file" -command \
+	{xcircuit::promptimportxschem}
    if {![catch {set XCOps(module,text)}]} {
       $m2 add command -label "Import text" -command {xcircuit::promptimporttext}
    }

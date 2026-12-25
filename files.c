@@ -2260,6 +2260,11 @@ Boolean loadfile(short mode, int libnum)
 	    temppmode = (strstr(temp, "EPSF") != NULL) ? 0 : 1;
          else if (!strcmp(pdchar, "Version:"))
 	    sscanf(temp, "%*c%*s %20s", version);
+	 else if (!strcmp(pdchar, "BusCharacter:")) {
+	    char buschar;
+	    if (sscanf(temp, "%*c%*s %c", &buschar) == 1)
+	       areawin->buschar = buschar;
+	 }
 	 else if (!strcmp(pdchar, "%Pages:")) {
 	    pdchar = advancetoken(temp);
 	    multipage = atoi(pdchar);
@@ -5779,6 +5784,12 @@ void savefile(short mode)
    tdate = time(NULL);
    fprintf(ps, "%%%%CreationDate: %s", asctime(localtime(&tdate)));
    fprintf(ps, "%%%%Pages: %d\n", multipage);
+
+   /* Without this, the notation for buses would depend on the setting	*/
+   /* at the time that the file is read.				*/
+
+   if (areawin->buschar != '(')
+      fprintf(ps, "%%  BusCharacter: %c\n", areawin->buschar);
 
    /* This is just a default value; each bounding box is declared per	*/
    /* page by the DSC "PageBoundingBox" keyword.			*/

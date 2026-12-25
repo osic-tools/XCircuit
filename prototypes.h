@@ -266,6 +266,10 @@ extern void importspice(void);
 extern Boolean importspicefile(char *);
 #endif
 
+/* from xschem.c */
+
+extern Boolean importxschem(char *);
+
 extern char *ridnewline(char *);
 extern void free_single(genericptr);
 extern void reset(objectptr, short);
@@ -987,6 +991,9 @@ extern stringpart *stringcopyall(stringpart *, objinstptr);
 extern stringpart *stringcopyback(stringpart *, objinstptr);
 extern stringpart *deletestring(stringpart *, stringpart **, objinstptr);
 extern Genericlist *break_up_bus(labelptr, objinstptr, Genericlist *);
+extern char **expandbundle(char *, int *);
+extern void freebundle(char **, int);
+extern Boolean isbundle(char *);
 extern int sub_bus_idx(labelptr, objinstptr);
 extern Boolean pin_is_bus(labelptr, objinstptr);
 extern int find_cardinal(int, labelptr, objinstptr);

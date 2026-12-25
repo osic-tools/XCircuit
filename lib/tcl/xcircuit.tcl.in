@@ -203,6 +203,10 @@ if {$envhomedir != {}} {
 }
 unset envhomedir
 
+# Support for reading xschem files.  This is also needed without a window.
+
+source ${tcllibdir}/xschem.tcl
+
 # Run the xcircuit start function
 
 if {[string length $argv] == 0} {

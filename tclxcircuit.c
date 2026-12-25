@@ -1909,6 +1909,7 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	    loccalls.callobj = master;
 	    loccalls.callinst = areawin->topinstance;
 	    loccalls.devindex = -1;
+	    loccalls.arrayindex = NULL;
 	    loccalls.ports = NULL;
 	    loccalls.next = NULL;
 
@@ -7405,9 +7406,10 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 	OrientIdx, EPSIdx, HandleIdx, UpdateIdx, ChangesIdx
    };
 
-   char *importTypes[] = {"xcircuit", "postscript", "background", "spice", NULL};
+   char *importTypes[] = {"xcircuit", "postscript", "background", "spice",
+	"xschem", NULL};
    enum ImportTypes {
-	XCircuitIdx, PostScriptIdx, BackGroundIdx, SPICEIdx
+	XCircuitIdx, PostScriptIdx, BackGroundIdx, SPICEIdx, XSchemIdx
    };
 
    char *linkTypes[] = {"independent", "dependent", "total", "linked",
@@ -7618,6 +7620,14 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 			"function is unavailable.\n", NULL);
 	       return TCL_ERROR;
 #endif
+	       break;
+
+	    case XSchemIdx:
+	       if (savepage != pageno) newpage(pageno);
+	       if (importxschem(Tcl_GetString(objv[3 + nidx])) == FALSE) {
+		  Tcl_SetResult(interp, "Cannot read xschem file.", NULL);
+		  return TCL_ERROR;
+	       }
 	       break;
 	 }
 

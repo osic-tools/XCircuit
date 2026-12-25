@@ -1231,8 +1231,10 @@ XCWindowData *create_new_window()
 
    /* Clear everything, because window events can arrive before the */
    /* rest of the structure has been filled in by GUI_init().	   */
+   /* (Not calloc(), which has no Tcl version to go with free().)   */
 
-   newwindow = (XCWindowData *)calloc(1, sizeof(XCWindowData));
+   newwindow = (XCWindowData *)malloc(sizeof(XCWindowData));
+   memset(newwindow, 0, sizeof(XCWindowData));
 
 #ifndef TCL_WRAPPER
 #ifdef HAVE_XPM
