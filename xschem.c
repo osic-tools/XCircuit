@@ -107,6 +107,7 @@ typedef struct _xssymbol {
     sympin *pin;
     int npins;
     char prefix;		/* First letter of the device name	*/
+    Boolean probe;		/* Only shows simulation results	*/
     Boolean netlisted;
     Boolean loaded;		/* Its schematic has been read		*/
     struct _xssymbol *next;
@@ -596,6 +597,16 @@ static stringpart *param_string(char *value)
 /* Make a Tcl expression from a value which refers to other parameters.	*/
 /* The names of parameters must be separated from what comes after.	*/
 
+/* "@" may also be the start of the name of a value in ngspice, such as	*/
+/* "@m.xm1.m0[gm]" or "@r1[i]", which is not a parameter.		*/
+
+static Boolean is_param_name(char *text)
+{
+    if (*text++ != '@') return FALSE;
+    while (isalnum(*text) || *text == '_') text++;
+    return (*text != '.' && *text != '[') ? TRUE : FALSE;
+}
+
 static char *param_expr(char *value)
 {
     char *expr = (char *)malloc(2 * strlen(value) + 32), *out;
@@ -603,7 +614,7 @@ static char *param_expr(char *value)
     strcpy(expr, "xcircuit::xsexpr {");
     out = expr + strlen(expr);
     while (*value != '\0') {
-	if (*value == '@') {
+	if (is_param_name(value)) {
 	    *out++ = *value++;
 	    while (isalnum(*value) || *value == '_') *out++ = *value++;
 	    if (*value != '\0' && !isspace(*value)) *out++ = ' ';
@@ -617,8 +628,10 @@ static char *param_expr(char *value)
 
 static Boolean is_expression(char *value)
 {
-    return (strstr(value, "expr(") != NULL || strchr(value, '@') != NULL) ?
-		TRUE : FALSE;
+    if (strstr(value, "expr(") != NULL) return TRUE;
+    for (; (value = strchr(value, '@')) != NULL; value++)
+	if (is_param_name(value)) return TRUE;
+    return FALSE;
 }
 
 /* Create a parameter with the value of an attribute.  If "is_expr" is	*/
@@ -900,12 +913,9 @@ static int layer_color(int layer)
 	"#ff0000", "#888800", "#00aaaa", "#880088", "#00aa00", "#0000cc",
 	"#666600", "#557755", "#aa2222", "#7ccc40", "#00ccaa", "#ce0097",
 	"#d2d46b", "#ef6158", "#fdb200"};
-    int color;
 
     if (layer < 0 || layer > 21 || name[layer] == NULL) return DEFAULTCOLOR;
-    color = xc_alloccolor(name[layer]);
-    addnewcolorentry(color);
-    return color;
+    return addnewcolorentry(xc_alloccolor(name[layer]));
 }
 
 /* A line, or a wire, of two points */
@@ -1161,6 +1171,52 @@ static Boolean is_annotation(record *rec)
     return FALSE;
 }
 
+/* Text that shows the result of a simulation */
+
+static Boolean is_result(xssymbol *sym, record *rec)
+{
+    char *hide = get_attrib(rec->attr, "hide");
+
+    if (hide != NULL && strcmp(hide, "false")) return FALSE;
+    if (sym->class != SYM_DEVICE) return FALSE;
+    if (strstr(rec->text, "[xschem ") != NULL) return FALSE;
+    if (strstr(rec->text, "spice_get") != NULL) return TRUE;
+    if (strstr(rec->text, "ngspice::") != NULL) return TRUE;
+    return (sym->probe && strstr(rec->text, "tcleval(") != NULL) ? TRUE : FALSE;
+}
+
+/* Make an expression for it.  All of the work is done by the procedure	*/
+/* "xsannotate", which needs the text, the positions of the pins, and	*/
+/* the values of the parameters.  The text is encoded, because it is	*/
+/* not in the form of an xcircuit expression.				*/
+
+static char *result_expr(xssymbol *sym, char *text)
+{
+    oparamptr ops;
+    char *expr, *out;
+    int i, size;
+
+    size = 3 * strlen(text) + 100 + 20 * sym->npins;
+    for (ops = sym->obj->params; ops != NULL; ops = ops->next)
+	size += 2 * strlen(ops->key) + 6;
+    expr = out = (char *)malloc(size);
+
+    out += sprintf(out, "xcircuit::xsannotate ");
+    for (; *text != '\0'; text++) {
+	if (isalnum(*text) || *text == '_') *out++ = *text;
+	else out += sprintf(out, "%%%02x", (u_char)*text);
+    }
+    out += sprintf(out, " {");
+    for (i = 0; i < sym->npins; i++)
+	out += sprintf(out, "{%d %d} ", to_xc(sym->pin[i].x), to_xc(-sym->pin[i].y));
+    out += sprintf(out, "} {");
+    for (ops = sym->obj->params; ops != NULL; ops = ops->next)
+	if (strncmp(ops->key, "xschem_", 7))
+	    out += sprintf(out, "%s {@%s} ", ops->key, ops->key);
+    sprintf(out, "}");
+    return expr;
+}
+
 /* Which way is a pin from the center of a symbol?  Returns the anchor	*/
 /* for a label that is outside of it.					*/
 
@@ -1224,7 +1280,8 @@ static void make_params(xssymbol *sym, xsfile *file)
 
     for (i = -1; i < file->number; i++) {
 	if (i < 0) text = sym->format;
-	else if (file->rec[i].type != 'T' || is_annotation(file->rec + i)) continue;
+	else if (file->rec[i].type != 'T' || (is_annotation(file->rec + i) &&
+			!is_result(sym, file->rec + i))) continue;
 	else text = file->rec[i].text;
 	if (text == NULL) continue;
 
@@ -1364,12 +1421,27 @@ static void make_symbol(xssymbol *sym, xsfile *file, char *dir)
 
 	for (i = 0; i < file->number; i++) {
 	    rec = file->rec + i;
-	    if (rec->type != 'T' || is_annotation(rec)) continue;
+	    if (rec->type != 'T' || (is_annotation(rec) && !is_result(sym, rec)))
+		continue;
 	    angle = place_text(rec, &anchor);
 	    lab = xs_label(obj, NORMAL, to_xc(rec->v[0]), to_xc(-rec->v[1]),
 			anchor, rec->v[5] * XS_TEXT);
 	    lab->rotation = angle;
-	    if (strstr(rec->text, "expr(") != NULL) {
+	    if (is_result(sym, rec)) {
+		oparamptr *last;
+
+		sprintf(key, "xschem_result%d", ++nexpr);
+		for (last = &obj->params; *last != NULL; last = &(*last)->next);
+		*last = make_new_parameter(key);
+		(*last)->type = XC_EXPR;
+		(*last)->which = P_SUBSTRING;
+		(*last)->parameter.expr = result_expr(sym, rec->text);
+		(*last)->next = NULL;
+		add_param_ref(&lab->string, key);
+		text = get_attrib(rec->attr, "layer");
+		if (text != NULL) lab->color = layer_color(atoi(text));
+	    }
+	    else if (strstr(rec->text, "expr(") != NULL) {
 		sprintf(key, "xschem_expr%d", ++nexpr);
 		add_param(obj, key, rec->text);
 		add_param_ref(&lab->string, key);
@@ -1567,6 +1639,7 @@ static xssymbol *get_symbol(char *ref, char *dir, attrib *attr, xsfile *embedded
 
     type = evaluate(get_attrib(sym->global, "type"));
     if (type == NULL) type = strdup("");
+    sym->probe = (!strcmp(type, "probe") || !strcmp(type, "ngprobe")) ? TRUE : FALSE;
     sym->class = SYM_DEVICE;
     if (!strcmp(type, "ipin") || !strcmp(type, "opin") || !strcmp(type, "iopin"))
 	sym->class = SYM_PORT;

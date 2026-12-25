@@ -125,6 +125,14 @@ proc xcircuit::xschem::newchild {} {
       }
    }
    interp alias $child abs_sym_path {} xcircuit::xschem::find
+
+   # Results of a simulation (see "ngspice.tcl")
+
+   $child eval {namespace eval ngspice {}}
+   interp alias $child ngspice::get_node {} xcircuit::sim::node
+   interp alias $child ngspice::get_voltage {} xcircuit::sim::childvoltage
+   interp alias $child ngspice::get_current {} xcircuit::sim::childcurrent
+   interp alias $child to_eng {} xcircuit::sim::engineering
 }
 
 #----------------------------------------------------------------------
@@ -239,7 +247,7 @@ proc xcircuit::xschem::find {name {dir {}} args} {
 # return the text by itself.
 #----------------------------------------------------------------------
 
-proc xcircuit::xschem::evaluate {text} {
+proc xcircuit::xschem::evaluate {text {path {}}} {
    variable child
    variable workdir
 
@@ -249,6 +257,7 @@ proc xcircuit::xschem::evaluate {text} {
    set savepwd {}
    catch {set savepwd $::env(PWD)}
    if {$workdir != {}} {set ::env(PWD) $workdir}
+   $child eval [list set path $path]	;# Used to show simulation results
    if {[catch {$child eval [list subst $text]} result]} {
       set result [subst -nocommands -novariables $text]
    }
@@ -301,7 +310,7 @@ proc xcircuit::xschem::calc {text} {
 #----------------------------------------------------------------------
 
 proc xcircuit::xsexpr {text} {
-   regsub -all {@\w+ ?} $text {} text		;# There are no such parameters
+   regsub -all {@\w+(?![\w.\[]) ?} $text {} text		;# There are no such parameters
    if {[string match "tcleval(*" $text]} {
       return [xcircuit::xschem::evaluate $text]
    }

@@ -699,6 +699,9 @@ extern Genericlist *translateup(Genericlist *, objectptr, objectptr, objinstptr)
 extern Genericlist *addpoly(objectptr, polyptr, Genericlist *);
 extern long zsign(long, long);
 extern Boolean mergenets(objectptr, Genericlist *, Genericlist *);
+extern int checkvalid(objectptr);
+extern char *spice_path(Boolean, char **);
+extern char *spice_net_name(int, Boolean);
 extern void removecall(objectptr, CalllistPtr);
 extern Genericlist *addpin(objectptr, objinstptr, labelptr, Genericlist *);
 extern Genericlist *addglobalpin(objectptr, objinstptr, labelptr, Genericlist *);

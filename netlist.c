@@ -99,6 +99,8 @@ static int trace_selects = 0;
 
 static Boolean is_temp_name(stringpart *);
 void promote_net(objectptr, Genericlist *, int);
+static oparamptr find_index_param(objectptr);
+u_int devindex(objectptr, CalllistPtr);
 
 static char *spice_devname = "X";   /* SPICE subcircuit device name */
 Boolean spice_end = True;	    /* whether or not to write a .end statement */
@@ -350,6 +352,192 @@ char *GetHierarchy(pushlistptr *stackptr, Boolean canonical)
    if (pushed_top) pop_stack(stackptr);
 
    return snew;
+}
+
+/*----------------------------------------------------------------------*/
+/* Find where the current drawing is in the hierarchy of the circuit,	*/
+/* for naming nets and devices the way that SPICE does.			*/
+/*									*/
+/* If "up" is TRUE, then leave out the last level.  An expression	*/
+/* parameter needs this when it is evaluated while drawing a symbol, to	*/
+/* get the schematic that the symbol is in.				*/
+/*									*/
+/* Returns the number of levels below the top.  "schem" is set to an	*/
+/* array of the schematics at each level, and "calls" to an array of	*/
+/* the calls from each one to the next.  Both must be freed.  Returns	*/
+/* -1 if the drawing is not part of a circuit.				*/
+/*----------------------------------------------------------------------*/
+
+static int find_levels(Boolean up, objectptr **schem, CalllistPtr **calls)
+{
+    pushlistptr plist, lists[2];
+    objinstptr *insts = NULL;
+    objectptr thisobj;
+    CalllistPtr clist;
+    int i, j, k, number = 0, count, level = 0;
+
+    /* All instances, starting from the top */
+
+    lists[0] = areawin->stack;
+    lists[1] = areawin->hierstack;
+    for (i = 0; i < 2; i++) {
+	for (count = 0, plist = lists[i]; plist != NULL; plist = plist->next) count++;
+	insts = (objinstptr *)realloc(insts, (number + count + 1) * sizeof(objinstptr));
+	for (k = number + count - 1, plist = lists[i]; plist != NULL;
+			plist = plist->next)
+	    insts[k--] = plist->thisinst;
+	number += count;
+    }
+    if (areawin->hierstack == NULL) insts[number++] = areawin->topinstance;
+    if (up) number--;
+
+    *schem = (objectptr *)malloc((number + 1) * sizeof(objectptr));
+    *calls = (CalllistPtr *)malloc((number + 1) * sizeof(CalllistPtr));
+
+    for (j = 0; j < number; j++) {
+	thisobj = insts[j]->thisobject;
+	if (thisobj->schemtype == SECONDARY) thisobj = thisobj->symschem;
+	if (j == 0) {
+	    if (thisobj->schemtype != PRIMARY) break;
+	    (*schem)[0] = thisobj;
+	    continue;
+	}
+
+	/* The same schematic again, or the page belonging to the symbol */
+
+	if (thisobj == (*schem)[level]) continue;
+
+	for (clist = (*schem)[level]->calls; clist != NULL; clist = clist->next)
+	    if (clist->callinst == insts[j]) break;
+	if (clist == NULL) break;
+	(*calls)[level++] = clist;
+	(*schem)[level] = clist->callobj;
+    }
+    free(insts);
+    if (number < 1 || j < number) {
+	free(*schem);
+	free(*calls);
+	return -1;
+    }
+    return level;
+}
+
+/*----------------------------------------------------------------------*/
+/* Get the name of a device as it is in a SPICE netlist.  Returns an	*/
+/* allocated string.							*/
+/*----------------------------------------------------------------------*/
+
+static char *spice_device_name(objectptr cschem, CalllistPtr clist)
+{
+    char *devname, *index, *name;
+    oparamptr ops;
+
+    if (clist->devindex == -1 && clist->arrayindex == NULL) {
+	cleartraversed(cschem);
+	resolve_indices(cschem, FALSE);
+    }
+    devname = (clist->devname == NULL) ? spice_devname : clist->devname;
+    while (isspace(*devname)) devname++;
+
+    ops = find_index_param(clist->callinst->thisobject);
+    if (ops != NULL) ops = match_instance_param(clist->callinst, ops->key);
+
+    if (clist->arrayindex != NULL)
+	index = strdup(clist->arrayindex);
+    else if (ops != NULL && ops->type == XC_STRING)
+	index = textprint(ops->parameter.string, clist->callinst);
+    else
+	index = strdup(d36a(devindex(cschem, clist)));
+
+    name = (char *)malloc(strlen(devname) + strlen(index) + 1);
+    sprintf(name, "%s%s", devname, index);
+    free(index);
+    return name;
+}
+
+/*----------------------------------------------------------------------*/
+/* Get the names of all levels of the hierarchy, such as "x1.x2.", or an */
+/* empty string at the top.  Returns an allocated string.		*/
+/*----------------------------------------------------------------------*/
+
+static char *spice_level_path(objectptr *schem, CalllistPtr *calls, int levels)
+{
+    char *path = strdup(""), *name;
+    int i;
+
+    for (i = 0; i < levels; i++) {
+	name = spice_device_name(schem[i], calls[i]);
+	path = (char *)realloc(path, strlen(path) + strlen(name) + 2);
+	strcat(path, name);
+	strcat(path, ".");
+	free(name);
+    }
+    return path;
+}
+
+/*----------------------------------------------------------------------*/
+/* The same, for the current drawing.  If "top" is not NULL, then set it */
+/* to the name of the schematic at the top.  Returns NULL if this is not */
+/* part of a circuit.							*/
+/*----------------------------------------------------------------------*/
+
+char *spice_path(Boolean up, char **top)
+{
+    objectptr *schem;
+    CalllistPtr *calls;
+    char *path;
+    int levels = find_levels(up, &schem, &calls);
+
+    if (levels < 0) return NULL;
+    path = spice_level_path(schem, calls, levels);
+    if (top != NULL) *top = schem[0]->name;
+    free(schem);
+    free(calls);
+    return path;
+}
+
+/*----------------------------------------------------------------------*/
+/* Get the name that SPICE uses for net "netid" of the current drawing.	*/
+/* A net which is connected to a port of a subcircuit has the name of	*/
+/* the net that is connected to it from above.  Returns an allocated	*/
+/* string, or NULL if this is not part of a circuit.			*/
+/*----------------------------------------------------------------------*/
+
+char *spice_net_name(int netid, Boolean up)
+{
+    objectptr *schem;
+    CalllistPtr *calls;
+    PortlistPtr port, callport;
+    stringpart *ppin;
+    char *path, *net, *name = NULL;
+    int levels = find_levels(up, &schem, &calls);
+
+    if (levels < 0) return NULL;
+
+    while (levels > 0 && netid >= 0) {
+	for (port = schem[levels]->ports; port != NULL; port = port->next)
+	    if (port->netid == netid) break;
+	if (port == NULL) break;
+	for (callport = calls[levels - 1]->ports; callport != NULL;
+			callport = callport->next)
+	    if (callport->portid == port->portid) break;
+	if (callport == NULL) break;
+	netid = callport->netid;
+	levels--;
+    }
+
+    ppin = nettopin(netid, schem[levels], NULL);
+    if (ppin != NULL) {
+	net = textprintsubnet(ppin, NULL, getsubnet(netid, schem[levels]));
+	path = spice_level_path(schem, calls, (netid < 0) ? 0 : levels);
+	name = (char *)malloc(strlen(path) + strlen(net) + 1);
+	sprintf(name, "%s%s", path, net);
+	free(path);
+	free(net);
+    }
+    free(schem);
+    free(calls);
+    return name;
 }
 
 /*----------------------------------------------------------------------*/
@@ -6994,6 +7182,12 @@ int checkvalid(objectptr cschem)
 	    /* Don't infinitely recurse if object is on its own schematic	*/
 
 	    if (callobj == pschem) continue;
+
+	    /* There is no netlist for an instance which is not netlistable,	*/
+	    /* unless it has a schematic.					*/
+
+	    if ((cinst->style & INST_NONETLIST) &&
+			(ignored_subcircuit(pschem, cgen) == NULL)) continue;
 
 	    /* If there is a symbol, don't check its parts, but check if its	*/
 	    /* netlist has been checkvalid.					*/

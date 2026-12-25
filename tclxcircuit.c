@@ -1454,7 +1454,7 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 {
    Tcl_Obj *rdict;
    int idx, result, mpage, spage, bvar, j;
-   Boolean valid, quiet;
+   Boolean valid, quiet, no_update = FALSE;
    char *option, *extension, *mode = NULL;
    pushlistptr stack;
    objectptr master, slave;
@@ -1487,6 +1487,9 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
    while (option = Tcl_GetString(objv[objc - (j++)]), option[0] == '-') {
       if (!strncmp(option + 1, "quiet", 5))
 	 quiet = TRUE;
+      else if ((idx == GetIdx) && (!strncmp(option + 1, "spice", 5) ||
+		!strncmp(option + 1, "path", 4)))
+	 no_update = TRUE;
    }
 
    /* Make sure a valid netlist exists for the current schematic */
@@ -1505,6 +1508,23 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
       case NextIdx: case PreviousIdx:
 	 /* These update the netlist only if needed */
 	 valid = True;
+	 break;
+      case GetIdx:
+	 /* The SPICE names are used by expressions which are evaluated	*/
+	 /* while drawing.  The netlist can't be changed at that time.	*/
+	 /* If it is not valid, then the circuit was changed after it	*/
+	 /* was simulated, so there is nothing to show.			*/
+
+	 if (no_update) {
+	    schemtopinst = areawin->topinstance;
+	    for (stack = areawin->stack; stack != NULL; stack = stack->next)
+	       schemtopinst = stack->thisinst;
+	    if ((schemtopinst->thisobject->schemtype != PRIMARY &&
+			schemtopinst->thisobject->schemtype != SECONDARY) ||
+			checkvalid(schemtopinst->thisobject) == -1)
+	       return TCL_ERROR;
+	    valid = True;
+	 }
 	 break;
    }
 
@@ -1633,7 +1653,7 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 
       case GetIdx: {	/* return hierarchical name of selected network */
 	 int stype, netid, lbus;
-	 Boolean uplevel, hier, canon;
+	 Boolean uplevel, hier, canon, spice, getpath;
 	 char *prefix = NULL;
 	 Matrix locctm;
 	 short *newselect;
@@ -1652,6 +1672,8 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	 hier = FALSE;
 	 canon = FALSE;
 	 quiet = FALSE;
+	 spice = FALSE;
+	 getpath = FALSE;
 	 while (option[0] == '-') {
 	    if (!strncmp(option + 1, "up", 2)) {
 	       uplevel = TRUE;
@@ -1665,11 +1687,31 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	    else if (!strncmp(option + 1, "quiet", 5)) {
 	       quiet = TRUE;
 	    }
+	    else if (!strncmp(option + 1, "spice", 5)) {
+	       spice = TRUE;
+	    }
+	    else if (!strncmp(option + 1, "path", 4)) {
+	       getpath = TRUE;
+	    }
 	    else if (sscanf(option, "%hd", &refpoint.x) == 1) {
 	       break;	/* This is probably a negative point position! */
 	    }
 	    objc--;
 	    option = Tcl_GetString(objv[objc - 1]);
+	 }
+
+	 if (getpath) {
+
+	    /* Return the names of the levels above this drawing as used by */
+	    /* SPICE, and the name of the schematic at the top.		    */
+
+	    char *top, *path = spice_path(uplevel, &top);
+	    if (path != NULL) {
+	       Tcl_AppendElement(interp, path);
+	       Tcl_AppendElement(interp, top);
+	       free(path);
+	    }
+	    return TCL_OK;
 	 }
 
 	 refinstance = (areawin->hierstack) ?  areawin->hierstack->thisinst
@@ -1712,7 +1754,8 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	 }
          if ((objc != 2) && (objc != 3)) {
 	    Tcl_WrongNumArgs(interp, 1, objv,
-			"get [selected|here|<name>] [-up][-hier][-canon][-quiet]");
+			"get [selected|here|<name>] [-up][-hier][-canon][-spice]"
+			"[-path][-quiet]");
 	    return TCL_ERROR;
 	 }
 	 if ((objc == 3) && !strcmp(Tcl_GetString(objv[2]), "here")) {
@@ -1855,7 +1898,29 @@ int xctcl_netlist(ClientData clientData, Tcl_Interp *interp,
 	    }
 	 }
 
-	 if (netlist->subnets == 0) {
+	 /* Names as used by SPICE.  This includes the hierarchy. */
+
+	 if (spice) {
+	    tlist = Tcl_NewListObj(0, NULL);
+	    lbus = 0;
+	    do {
+	       netid = (netlist->subnets == 0) ? netlist->net.id :
+			(netlist->net.list + lbus)->netid;
+	       snew = spice_net_name(netid, uplevel);
+	       if (snew == NULL) break;
+	       Tcl_ListObjAppendElement(interp, tlist, Tcl_NewStringObj(snew, -1));
+	       free(snew);
+	    } while (++lbus < netlist->subnets);
+	    if (netlist->subnets == 0 && lbus == 1) {
+	       Tcl_Obj *tname;
+	       Tcl_ListObjIndex(interp, tlist, 0, &tname);
+	       Tcl_SetObjResult(interp, tname);
+	       Tcl_DecrRefCount(tlist);
+	    }
+	    else
+	       Tcl_SetObjResult(interp, tlist);
+	 }
+	 else if (netlist->subnets == 0) {
 	    netid = netlist->net.id;
 	    ppin = nettopin(netid, master, (prefix == NULL) ? "" : prefix);
 	    snew = textprint(ppin, refinstance);

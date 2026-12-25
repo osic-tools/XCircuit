@@ -3146,6 +3146,14 @@ proc xcircuit::makemenus {window} {
 	{if {$XCOps(forcenets)} {xcircuit::netlist update}; \
 	xcircuit::netlist write pcb pcbnet}
 
+   $m add separator
+   $m add command -label "Simulate with ngspice" -command \
+	{xcircuit::simulate}
+   $m add command -label "Simulate, show live values" -command \
+	{xcircuit::simulate -live}
+   $m add command -label "Stop simulation" -command {xcircuit::simstop}
+   $m add command -label "Clear simulation values" -command {xcircuit::simclear}
+
    set m2 [menu $m.pinmenu -tearoff 0]
    $m2 add command -label "Normal label" -command {xcircuit::label type normal}
    $m2 add command -label "Local Pin" -command {xcircuit::label type pin}
