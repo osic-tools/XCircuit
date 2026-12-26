@@ -1880,7 +1880,8 @@ proc xcircuit::promptloadfile {} {
 	{xcircuit::page load [.filelist.textent.txt get] -replace \
 	[.filelist.techself.techselect cget -text] \
 	-target $XCOps(library); wm withdraw .filelist}
-   .filelist.listwin.win configure -data "ps eps"
+   .filelist.listwin.win configure -data \
+	"ps eps sch sym spice spc spi ckt sp cir cdl"
    .filelist.textent.title.field configure -text "Select file to load:"
    .filelist.textent.txt delete 0 end
    xcircuit::popupfilelist
@@ -2518,6 +2519,7 @@ proc xcircuit::toolbar {value} {
 
 set XCOps(sheetsize) letter
 set XCOps(spiceend)  true
+set XCOps(simwindow) true
 set XCOps(forcenets) true
 set XCOps(hold)      true
 
@@ -3152,6 +3154,8 @@ proc xcircuit::makemenus {window} {
    $m add command -label "Simulate, show live values" -command \
 	{xcircuit::simulate -live}
    $m add command -label "Stop simulation" -command {xcircuit::simstop}
+   $m add check -label "Show ngspice output" -variable XCOps(simwindow) \
+	-onvalue true -offvalue false -command {xcircuit::sim::showwindow}
    $m add command -label "Clear simulation values" -command {xcircuit::simclear}
 
    set m2 [menu $m.pinmenu -tearoff 0]

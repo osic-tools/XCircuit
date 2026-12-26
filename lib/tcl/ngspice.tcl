@@ -24,7 +24,10 @@
 
 namespace eval xcircuit::sim {
    variable top {}		;# Name of the schematic that was simulated
-   variable stage idle		;# "idle", "source", or "run"
+   variable stage idle		;# "idle", "source", "run", or "command"
+   variable maxlines 5000	;# Lines to keep in the output window
+   variable history {}		;# Commands typed in the output window
+   variable histpos 0
    variable needrun 0		;# Is a "run" command needed?
    variable live 0		;# Show values while running
    variable interval 500	;# Time between updates, in milliseconds
@@ -45,6 +48,171 @@ proc xcircuit::sim::message {text} {
    }]} {
       puts stdout $text
    }
+}
+
+#----------------------------------------------------------------------
+# A window for the output of ngspice.  Commands can be typed into it.
+#----------------------------------------------------------------------
+
+proc xcircuit::sim::makewindow {} {
+   if {[info commands toplevel] == {}} {return 0}	;# Batch mode
+   if {[winfo exists .ngspice]} {return 1}
+
+   toplevel .ngspice
+   wm title .ngspice "ngspice"
+   wm protocol .ngspice WM_DELETE_WINDOW {wm withdraw .ngspice}
+
+   frame .ngspice.top
+   text .ngspice.top.text -width 90 -height 24 -wrap none -font {Courier 11} \
+	-bg white -fg black -state disabled \
+	-yscrollcommand {.ngspice.top.vscroll set}
+   scrollbar .ngspice.top.vscroll -command {.ngspice.top.text yview}
+   pack .ngspice.top.vscroll -side right -fill y
+   pack .ngspice.top.text -side left -fill both -expand true
+   .ngspice.top.text tag configure command -foreground blue
+   .ngspice.top.text tag configure error -foreground red
+
+   frame .ngspice.bottom
+   label .ngspice.bottom.prompt -text "ngspice ->"
+   entry .ngspice.bottom.entry -bg white -font {Courier 11}
+   button .ngspice.bottom.stop -text "Stop" -command {xcircuit::simstop}
+   button .ngspice.bottom.clear -text "Clear" -command \
+	{xcircuit::sim::clearwindow}
+   button .ngspice.bottom.close -text "Close" -command {wm withdraw .ngspice}
+   pack .ngspice.bottom.close .ngspice.bottom.clear .ngspice.bottom.stop \
+	-side right -padx 4
+   pack .ngspice.bottom.prompt -side left -padx 4
+   pack .ngspice.bottom.entry -side left -fill x -expand true
+
+   pack .ngspice.bottom -side bottom -fill x -pady 4
+   pack .ngspice.top -side top -fill both -expand true
+
+   bind .ngspice.bottom.entry <Return> {xcircuit::sim::entercommand}
+   bind .ngspice.bottom.entry <Up> {xcircuit::sim::recall -1}
+   bind .ngspice.bottom.entry <Down> {xcircuit::sim::recall 1}
+   bind .ngspice.bottom.entry <Control-c> {xcircuit::simstop ; break}
+   return 1
+}
+
+# Show or hide the window, according to the setting in the menu
+
+proc xcircuit::sim::showwindow {} {
+   if {![info exists ::XCOps(simwindow)] || !$::XCOps(simwindow)} {
+      catch {wm withdraw .ngspice}
+      return
+   }
+   if {![makewindow]} return
+   if {[wm state .ngspice] == "withdrawn"} {wm deiconify .ngspice}
+}
+
+proc xcircuit::sim::clearwindow {} {
+   catch {
+      .ngspice.top.text configure -state normal
+      .ngspice.top.text delete 1.0 end
+      .ngspice.top.text configure -state disabled
+   }
+}
+
+#----------------------------------------------------------------------
+# Add output to the window.  A line ending with a return instead of a
+# newline is written over by the next one.  ngspice uses this to show how
+# far it is.  In batch mode, the output goes to the terminal, which knows
+# what to do with a return.
+#----------------------------------------------------------------------
+
+proc xcircuit::sim::output {text {tag {}}} {
+   variable live
+   variable maxlines
+   variable history
+
+   # Showing live values interrupts the simulation many times.  Leave
+   # out what ngspice says about that.
+
+   if {$live} {
+      regsub -all -line {^(ngspice \d+ -> .*|\s*Interrupted once.*|doAnalyses:.*|(run )?simulation interrupted|)\n} \
+		$text {} text
+      if {$text == {}} return
+   }
+
+   if {![makewindow]} {
+      puts -nonewline stdout $text
+      flush stdout
+      return
+   }
+
+   set w .ngspice.top.text
+   set atend [expr {[lindex [$w yview] 1] >= 0.999}]
+   $w configure -state normal
+   while {[regexp {^([^\r\n]*)([\r\n])(.*)$} $text match line end text]} {
+
+      # The mark "progress" is at the start of a line to be written over
+
+      if {[lsearch [$w mark names] progress] >= 0} {
+	 $w delete progress "end - 1 chars"
+	 $w mark unset progress
+      }
+      set linetag $tag
+      if {[regexp {^ngspice \d+ -> } $line] || \
+		($line != {} && $line == [lindex $history end])} {
+	 set linetag command
+      }
+      if {[regexp -nocase {^\s*(fatal )?error|aborted} $line]} {
+	 set linetag error
+      }
+      if {$end == "\r"} {
+	 $w mark set progress "end - 1 chars"
+	 $w mark gravity progress left
+	 $w insert end $line $linetag
+      } else {
+	 $w insert end "$line\n" $linetag
+      }
+   }
+   set extra [expr {int([$w index end]) - $maxlines}]
+   if {$extra > 0} {$w delete 1.0 "$extra.0"}
+   $w configure -state disabled
+
+   # Keep the last line in view, unless the user is looking at others
+
+   if {$atend} {$w see end}
+}
+
+#----------------------------------------------------------------------
+# Handle a command that was typed into the window
+#----------------------------------------------------------------------
+
+proc xcircuit::sim::entercommand {} {
+   variable history
+   variable histpos
+   variable stage
+
+   set command [string trim [.ngspice.bottom.entry get]]
+   if {$command == {}} return
+   if {[spice status] == "busy"} {
+      output "(The simulation is running.  Use \"Stop\" to interrupt it.)\n" error
+      return
+   }
+   .ngspice.bottom.entry delete 0 end
+   lappend history $command
+   set histpos [llength $history]
+
+   if {[spice status] == "init"} {
+      output "(ngspice is not running.  Simulate a schematic first.)\n" error
+      return
+   }
+   set stage command
+   if {[catch {spice command $command} result]} {
+      set stage idle
+      output "$result\n" error
+   }
+}
+
+proc xcircuit::sim::recall {step} {
+   variable history
+   variable histpos
+
+   set histpos [expr {max(0, min([llength $history], $histpos + $step))}]
+   .ngspice.bottom.entry delete 0 end
+   .ngspice.bottom.entry insert 0 [lindex $history $histpos]
 }
 
 #----------------------------------------------------------------------
@@ -139,10 +307,13 @@ proc xcircuit::simulate {{option {}}} {
 
    xcircuit::netlist write spice spc
    set name [lindex [split $top :] 0]
-   set tempfile "${name}_sim.spc"
+   set tempfile "[string map {{ } _} $name]_sim.spc"
    sim::prepare ${name}.spc $tempfile	;# (This may be an error)
 
    spice notify xcircuit::sim::notify
+   spice monitor xcircuit::sim::output
+   sim::clearwindow
+   sim::showwindow
    set stage source
    sim::message "Simulating $top"
    if {[catch {spice source $tempfile} message]} {
@@ -233,6 +404,14 @@ proc xcircuit::sim::notify {reason} {
 
    if {$stage == "idle"} return
    if {$reason == "paused"} return	;# See "liveupdate"
+
+   # A command typed by the user may have changed any of the values
+
+   if {$stage == "command" && $reason != "exit"} {
+      set stage idle
+      update
+      return
+   }
 
    # Show any errors
 

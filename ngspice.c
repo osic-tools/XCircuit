@@ -117,6 +117,10 @@ static Tcl_Obj *spicenotify = NULL;	/* Command to run when it ends	*/
 
 #define MAX_OUTPUT 1000000	/* Forget older output if there is more	*/
 
+static Tcl_Obj *spicemonitor = NULL;	/* Command to show the output	*/
+static char *monitortext = NULL;	/* Output which was not shown yet */
+static char *monitorline = NULL;	/* Unfinished line of output	*/
+
 static void spice_ended(int);
 static void spice_handler(ClientData, int);
 
@@ -325,6 +329,92 @@ int send_to_spice(char *text)
 }
 
 /*------------------------------------------------------*/
+/* Pass output on to the Tcl command that was given to	*/
+/* "spice monitor", so that it can be shown.  This is	*/
+/* never done while xcircuit is in the middle of	*/
+/* something, such as drawing.				*/
+/*------------------------------------------------------*/
+
+static void show_output(ClientData clientdata)
+{
+   Tcl_Obj *command, *text;
+   UNUSED(clientdata);
+
+   if (monitortext == NULL) return;
+   text = Tcl_NewStringObj(monitortext, -1);
+   free(monitortext);
+   monitortext = NULL;
+   if (spicemonitor == NULL) {
+      Tcl_DecrRefCount(text);
+      return;
+   }
+   command = Tcl_DuplicateObj(spicemonitor);
+   Tcl_IncrRefCount(command);
+   if (Tcl_ListObjAppendElement(xcinterp, command, text) == TCL_OK)
+      if (Tcl_EvalObjEx(xcinterp, command, TCL_EVAL_GLOBAL) != TCL_OK)
+	 Tcl_BackgroundError(xcinterp);
+   Tcl_DecrRefCount(command);
+}
+
+/*------------------------------------------------------*/
+/* Collect output from a simulation for the monitor.	*/
+/* Only whole lines are used.  These end with a return	*/
+/* instead of a newline if the next one is meant to be	*/
+/* written over it.  Of those, only the last one is	*/
+/* kept.						*/
+/*------------------------------------------------------*/
+
+static void monitor_output(char *text)
+{
+   char *end, *line, *last, save;
+   int length;
+
+   if (spicemonitor == NULL || spice_state != SPICE_BUSY) {
+      if (monitorline != NULL) free(monitorline);
+      monitorline = NULL;
+      return;
+   }
+
+   while (*text != '\0') {
+      end = text + strcspn(text, "\r\n");
+      if (*end != '\0') end++;
+      save = *end;
+      *end = '\0';
+      length = (monitorline == NULL) ? 0 : strlen(monitorline);
+      monitorline = (char *)realloc(monitorline, length + strlen(text) + 1);
+      strcpy(monitorline + length, text);
+      *end = save;
+      text = end;
+
+      length = strlen(monitorline);
+      if (monitorline[length - 1] != '\r' && monitorline[length - 1] != '\n')
+	 break;
+
+      /* The marks are not of any interest */
+
+      line = monitorline;
+      monitorline = NULL;
+      if (strstr(line, SPICE_MARK) == NULL) {
+	 if (monitortext == NULL) monitortext = strdup("");
+	 length = strlen(monitortext);
+
+	 /* Remove a line that would be written over */
+
+	 if (length > 0 && monitortext[length - 1] == '\r') {
+	    for (last = monitortext + length - 1; last > monitortext &&
+			*(last - 1) != '\n' && *(last - 1) != '\r'; last--);
+	    length = (int)(last - monitortext);
+	 }
+	 monitortext = (char *)realloc(monitortext, length + strlen(line) + 1);
+	 strcpy(monitortext + length, line);
+	 Tcl_CancelIdleCall(show_output, NULL);
+	 Tcl_DoWhenIdle(show_output, NULL);
+      }
+      free(line);
+   }
+}
+
+/*------------------------------------------------------*/
 /* Add what ngspice has written to "spiceout".  This	*/
 /* does not wait.  Returns FALSE if ngspice has exited.	*/
 /*------------------------------------------------------*/
@@ -351,6 +441,8 @@ static Boolean read_from_spice()
       for (ptr = buffer; ptr < buffer + n; ptr++)
 	 if (*ptr != '\0') spiceout[spicelen++] = *ptr;
       spiceout[spicelen] = '\0';
+      buffer[n] = '\0';
+      monitor_output(buffer);
 
       /* While a simulation is running, it reports the progress on a	*/
       /* line that keeps being overwritten.  Only the last one matters.	*/
@@ -627,6 +719,8 @@ static void spice_ended(int force)
       spicelog = strdup(spiceout);
    }
    spicelen = 0;
+   if (monitorline != NULL) free(monitorline);
+   monitorline = NULL;
    spice_state = SPICE_INIT;
    spicepaused = FALSE;
    Tcl_CancelIdleCall(notify_spice, (ClientData)"done");
@@ -776,6 +870,11 @@ static int launch_spice(Tcl_Interp *interp)
 /*   value <expression>	The same, but don't interrupt a	*/
 /*			simulation, and it is not an	*/
 /*			error if there is no value	*/
+/*   command <command>	Start any command that may take	*/
+/*			long, the same way as "run"	*/
+/*   monitor [<command>] Command to show the output from */
+/*			simulations.  The text is added	*/
+/*			to it.				*/
 /*   get		Output of the last simulation	*/
 /*   flush		Discard that			*/
 /*   notify [<command>]	Command to run when a simulation */
@@ -790,16 +889,17 @@ int xctcl_spice(ClientData clientData, Tcl_Interp *interp,
    int result, idx;
    char *msg, *command;
    double seconds;
+   Tcl_Obj **callback;
 
    static char *subCmds[] = {
 	"start", "send", "get", "break", "resume", "status",
 	"flush", "exit", "run", "print", "source", "wait",
-	"value", "notify", "progress", NULL
+	"value", "notify", "progress", "command", "monitor", NULL
    };
    enum SubIdx {
 	StartIdx, SendIdx, GetIdx, BreakIdx, ResumeIdx, StatusIdx,
 	FlushIdx, ExitIdx, RunIdx, PrintIdx, SourceIdx, WaitIdx,
-	ValueIdx, NotifyIdx, ProgressIdx
+	ValueIdx, NotifyIdx, ProgressIdx, CommandIdx, MonitorIdx
    };
 
    if (objc == 1 || objc > 3) {
@@ -953,16 +1053,33 @@ int xctcl_spice(ClientData clientData, Tcl_Interp *interp,
 	 Tcl_SetObjResult(interp, Tcl_NewDoubleObj(spicetime));
 	 break;
 
+      case CommandIdx:
+	 if (objc != 3) {
+	    Tcl_WrongNumArgs(interp, 2, objv, "command");
+	    return TCL_ERROR;
+	 }
+	 if (spice_state != SPICE_READY) {
+	    Tcl_SetResult(interp, "Spice process busy or nonexistant", NULL);
+	    return TCL_ERROR;
+	 }
+	 if (simulate_spice(Tcl_GetString(objv[2])) < 0) {
+	    Tcl_SetResult(interp, "ngspice has exited", NULL);
+	    return TCL_ERROR;
+	 }
+	 break;
+
       case NotifyIdx:
+      case MonitorIdx:
+	 callback = (idx == NotifyIdx) ? &spicenotify : &spicemonitor;
 	 if (objc == 2) {
-	    if (spicenotify != NULL) Tcl_SetObjResult(interp, spicenotify);
+	    if (*callback != NULL) Tcl_SetObjResult(interp, *callback);
 	    break;
 	 }
-	 if (spicenotify != NULL) Tcl_DecrRefCount(spicenotify);
-	 spicenotify = NULL;
+	 if (*callback != NULL) Tcl_DecrRefCount(*callback);
+	 *callback = NULL;
 	 if (*Tcl_GetString(objv[2]) != '\0') {
-	    spicenotify = objv[2];
-	    Tcl_IncrRefCount(spicenotify);
+	    *callback = objv[2];
+	    Tcl_IncrRefCount(*callback);
 	 }
 	 break;
 

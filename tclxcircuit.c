@@ -7438,6 +7438,26 @@ static Boolean loadasglibs()
 #endif /* ASG */
 
 /*----------------------------------------------------------------------*/
+/* Read a SPICE netlist and draw a schematic for it.  Don't add it to a	*/
+/* page that already has something on it.				*/
+/*----------------------------------------------------------------------*/
+
+Boolean loadspicefile(char *filename)
+{
+#ifdef ASG
+   if (topobject->parts > 0 || topobject->symschem != NULL) go_to_blank_page(-1);
+   if (loadasglibs() == FALSE) {
+      Wprintf("Error loading library.");
+      return FALSE;
+   }
+   return importspicefile(filename);
+#else
+   Wprintf("Cannot read SPICE file %s:  ASG is not compiled in.", filename);
+   return FALSE;
+#endif
+}
+
+/*----------------------------------------------------------------------*/
 
 int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 	int objc, Tcl_Obj *const objv[])

@@ -2593,7 +2593,7 @@ static Boolean draw_schematic(xsfile *file, char *filename, xssymbol *parent)
 /* Go to the first blank page, or make a new one.  Page "reserved" is	*/
 /* left alone.								*/
 
-static void go_to_blank_page(int reserved)
+void go_to_blank_page(int reserved)
 {
     objectptr pageobj;
     int i;
