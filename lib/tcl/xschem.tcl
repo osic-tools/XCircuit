@@ -1,7 +1,7 @@
 #----------------------------------------------------------------------
-# xschem.tcl --- Support for reading xschem schematics and symbols
+# xschem.tcl --- Support for reading and writing xschem schematics
 #
-# The reader itself is in "xschem.c".  These procedures take care of
+# The rest of it is in "xschem.c".  These procedures take care of
 # the parts of an xschem drawing that depend on Tcl:  Finding symbols by
 # way of the "xschemrc" file, attributes that are in "tcleval(...)", and
 # attributes that are in "expr(...)".
@@ -12,6 +12,7 @@ namespace eval xcircuit::xschem {
    variable rcused {}		;# The file that the paths came from
    variable child {}		;# Interpreter for xschemrc and tcleval
    variable workdir {}		;# Directory of the schematic
+   variable exporting 0		;# Set while writing a file
 }
 
 #----------------------------------------------------------------------
@@ -210,18 +211,24 @@ proc xcircuit::xschem::find {name {dir {}} args} {
    variable paths
    variable child
    variable rcused
+   variable exporting
 
    if {$name == {} || [regexp {^https?://} $name]} {return {}}
    if {[file pathtype $name] == "absolute"} {
       return [expr {[file isfile $name] ? $name : {}}]
    }
-   foreach path [concat $paths [list $dir]] {
+   set choices [concat $paths [list $dir]]
+   if {[string match "./*" $name] && $dir != {}} {set choices [list $dir]}
+   foreach path $choices {
       if {$path == {}} continue
       set filename [file join $path $name]
       if {[file isfile $filename]} {return [file normalize $filename]}
    }
 
-   # If it is not in any of those, then find a PDK which has the file
+   # If it is not in any of those, then find a PDK which has the file.  That
+   # would not help xschem to find it when writing a file.
+
+   if {$exporting && $rcused != {}} {return {}}
 
    set root /usr/share/pdk
    catch {set root $::env(PDK_ROOT)}
@@ -334,4 +341,133 @@ proc xcircuit::xsexpr {text} {
    }
    append result $text
    return $result
+}
+
+#----------------------------------------------------------------------
+# Decode an image from xschem, and write it to a temporary file in PPM
+# format.  Returns the name of the file, or an empty string if the image
+# can't be read.  Tk reads PNG images.  Without Tk, or for a JPEG image,
+# try to use the program "convert" from ImageMagick.
+#----------------------------------------------------------------------
+
+proc xcircuit::xschem::image {data} {
+   if {[catch {binary decode base64 $data} bytes]} {return {}}
+   set filename [tempfile]
+   if {![catch {
+      set photo [image create photo -data $bytes]
+      $photo write $filename -format ppm -background white
+      image delete $photo
+   }]} {return $filename}
+   foreach prog {magick convert} {
+      if {[auto_execok $prog] == {}} continue
+      if {![catch {
+	 set fd [open "| $prog - -background white -flatten -depth 8 ppm:$filename" w]
+	 fconfigure $fd -translation binary
+	 puts -nonewline $fd $bytes
+	 close $fd
+      }]} {return $filename}
+   }
+   file delete $filename
+   return {}
+}
+
+#----------------------------------------------------------------------
+# Writing xschem files:  Use the xschemrc file of the directory that the
+# file is in, because that is where xschem will look for symbols.  At the
+# end, return a message if that file is somewhere else.
+#----------------------------------------------------------------------
+
+proc xcircuit::xschem::startexport {dir} {
+   variable paths
+   variable rcused
+   variable child
+   variable workdir
+   variable saved
+   variable exporting
+
+   set exporting 1
+   set saved [list $paths $rcused $child $workdir]
+   set child {}
+   start [file join $dir none.sch]
+   return
+}
+
+proc xcircuit::xschem::endexport {dir} {
+   variable paths
+   variable rcused
+   variable child
+   variable workdir
+   variable saved
+   variable exporting
+
+   set exporting 0
+   catch {interp delete $child}
+   set rcfile $rcused
+   lassign $saved paths rcused child workdir
+
+   # xschem reads the xschemrc file in the directory where it is started
+
+   if {$rcfile == {} || [file dirname $rcfile] == $dir} {return {}}
+   return "To open it in xschem, use:  cd $dir ; xschem --rcfile $rcfile"
+}
+
+#----------------------------------------------------------------------
+# Get the full name of a schematic to write, without the extension
+#----------------------------------------------------------------------
+
+proc xcircuit::xschem::exportname {filename} {
+   set filename [file normalize $filename]
+   if {[file extension $filename] == ".sch"} {
+      set filename [file rootname $filename]
+   }
+   if {![file isdirectory [file dirname $filename]]} {
+      error "There is no directory [file dirname $filename]"
+   }
+   return $filename
+}
+
+#----------------------------------------------------------------------
+# Find an xschem symbol for an object from an xcircuit library.  The name
+# is "<library>::<device>", where the library may also be the directory
+# that has the symbols of a PDK.  "generic" and the other libraries of
+# xcircuit do not have the same names of devices as xschem does.
+#----------------------------------------------------------------------
+
+proc xcircuit::xschem::finddevice {name dir} {
+   if {![regexp {^(.*)::(.*)$} $name match library device]} {return {}}
+   if {$library == {}} {return {}}
+   foreach choice [list $library/$device.sym $device.sym] {
+      if {[find $choice $dir] != {}} {return $choice}
+   }
+   return {}
+}
+
+#----------------------------------------------------------------------
+# Images, which are in base64 encoding
+#----------------------------------------------------------------------
+
+proc xcircuit::xschem::tempfile {} {
+   set fd [file tempfile filename xcircuit.ppm]
+   close $fd
+   return $filename
+}
+
+proc xcircuit::xschem::encode {filename} {
+   if {[catch {
+      set photo [image create photo -file $filename]
+      set bytes [$photo data -format png]
+      image delete $photo
+   }]} {
+      set bytes {}
+      foreach prog {magick convert} {
+	 if {[auto_execok $prog] == {}} continue
+	 if {![catch {
+	    set fd [open "| $prog ppm:$filename png:-" r]
+	    fconfigure $fd -translation binary
+	    set bytes [read $fd]
+	    close $fd
+	 }]} break
+      }
+   }
+   return [binary encode base64 $bytes]
 }

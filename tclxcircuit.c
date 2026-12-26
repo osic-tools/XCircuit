@@ -7482,13 +7482,13 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 	"load", "list", "import", "save", "saveonly", "make", "directory",
 	"reset", "links", "fit", "filename", "label", "scale", "width",
 	"height", "size", "margins", "bbox", "goto", "orientation",
-	"encapsulation", "handle", "update", "changes", NULL
+	"encapsulation", "handle", "update", "changes", "export", NULL
    };
    enum SubIdx {
 	LoadIdx, ListIdx, ImportIdx, SaveIdx, SaveOnlyIdx, MakeIdx, DirIdx,
 	ResetIdx, LinksIdx, FitIdx, FileIdx, LabelIdx, ScaleIdx,
 	WidthIdx, HeightIdx, SizeIdx, MarginsIdx, BBoxIdx, GoToIdx,
-	OrientIdx, EPSIdx, HandleIdx, UpdateIdx, ChangesIdx
+	OrientIdx, EPSIdx, HandleIdx, UpdateIdx, ChangesIdx, ExportIdx
    };
 
    char *importTypes[] = {"xcircuit", "postscript", "background", "spice",
@@ -7718,6 +7718,20 @@ int xctcl_page(ClientData clientData, Tcl_Interp *interp,
 
 	 /* Redraw */
 	 drawarea(areawin->area, NULL, NULL);
+	 break;
+
+      case ExportIdx:
+	 if ((objc - nidx) != 4 || strcmp(Tcl_GetString(objv[2 + nidx]), "xschem")) {
+	    Tcl_WrongNumArgs(interp, 2, objv, "xschem <filename>");
+	    return TCL_ERROR;
+	 }
+	 if (savepage != pageno) newpage(pageno);
+	 i = exportxschem(Tcl_GetString(objv[3 + nidx]));
+	 if (savepage != pageno) newpage(savepage);
+	 if (i == FALSE) {
+	    Tcl_SetResult(interp, "Cannot write xschem file.", NULL);
+	    return TCL_ERROR;
+	 }
 	 break;
 
       case MakeIdx:

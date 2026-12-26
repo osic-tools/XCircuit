@@ -1037,7 +1037,8 @@ int rgb_alloccolor(int red, int green, int blue)
       }
       else {
 	 // No graphics mode:  Force pixel to be 24 bit RGB
-	 pixval = (red & 0xff) | ((blue & 0xff) << 8) | ((green & 0xff) << 16);
+	 // (the values are 16 bits), in the same order as xc_alloccolor()
+	 pixval = ((red >> 8) & 0xff) | (green & 0xff00) | ((blue & 0xff00) << 8);
       }
 
       // Add this to the colormap

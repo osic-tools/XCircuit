@@ -1,5 +1,5 @@
 /*----------------------------------------------------------------------*/
-/* xschem.c --- Read schematics and symbols from xschem			*/
+/* xschem.c --- Read and write schematics and symbols for xschem	*/
 /*									*/
 /* An xschem symbol becomes an object in the user library.  Its "format" */
 /* attribute, which is the pattern for the SPICE netlist, becomes a	*/
@@ -26,6 +26,7 @@
 #ifndef _MSC_VER
 #include <X11/Intrinsic.h>
 #include <X11/StringDefs.h>
+#include <unistd.h>
 #endif
 
 #include "xcircuit.h"
@@ -37,6 +38,9 @@ extern XCWindowData *areawin;
 extern Globaldata xobjs;
 extern fontinfo *fonts;
 extern short fontcount;
+extern colorindex *colorlist;
+extern Display *dpy;
+extern int number_colors;
 
 /* The grid of 10 units in xschem becomes 16 units in xcircuit.  Text	*/
 /* is scaled to be about the same width.				*/
@@ -87,6 +91,7 @@ typedef struct {
     double x, y;
     int order;
     Boolean ignore;
+    char dir;			/* 'i', 'o', or 'b' (both)		*/
 } sympin;
 
 /* A symbol, as used in one or more schematics */
@@ -96,6 +101,8 @@ enum symclass {SYM_DEVICE, SYM_LABEL, SYM_PORT, SYM_NOCONN, SYM_COMMANDS,
 
 typedef struct _xssymbol {
     char *key;			/* File name and alternate schematic	*/
+    char *ref;			/* Name that a schematic uses for it	*/
+    char *filename;		/* Or NULL if it is embedded		*/
     int class;
     char name[80];		/* Name of the subcircuit		*/
     objectptr obj;		/* Or NULL if there is nothing to draw	*/
@@ -107,6 +114,7 @@ typedef struct _xssymbol {
     sympin *pin;
     int npins;
     char prefix;		/* First letter of the device name	*/
+    char dir;			/* Direction of a port, as for a pin	*/
     Boolean probe;		/* Only shows simulation results	*/
     Boolean netlisted;
     Boolean loaded;		/* Its schematic has been read		*/
@@ -118,9 +126,14 @@ typedef struct _xssymbol {
 
 static xssymbol *symbols = NULL;
 
+/* When writing a file, symbols are read only to compare them with the	*/
+/* ones in the drawing, so they don't go into a library.		*/
+
+static Boolean comparing = FALSE;
+
 /* Things that were left out, for a summary at the end */
 
-static int num_graphs, num_missing, num_shorted, num_pages;
+static int num_graphs, num_images, num_missing, num_shorted, num_pages;
 
 /* Forward declaration */
 
@@ -226,6 +239,31 @@ static attrib *parse_attribs(char *text)
 	last = &new->next;
     }
     return list;
+}
+
+/* Add one to the end of a string, in the same format */
+
+static void add_attrib(char **text, char *key, char *value)
+{
+    int len = (*text == NULL) ? 0 : strlen(*text);
+    char *out, *p;
+    Boolean quoted = (*value == '\0') ? TRUE : FALSE;
+
+    for (p = value; *p != '\0'; p++)
+	if (!isalnum(*p) && strchr("_.:/+-@$%*#()'[],<>!?", *p) == NULL)
+	    quoted = TRUE;
+
+    *text = (char *)realloc(*text, len + strlen(key) + 2 * strlen(value) + 5);
+    out = *text + len;
+    if (len > 0) *out++ = (strlen(value) > 30) ? '\n' : ' ';
+    out += sprintf(out, "%s=", key);
+    if (quoted) *out++ = '"';
+    for (p = value; *p != '\0'; p++) {
+	if (*p == '"' || *p == '\\') *out++ = '\\';
+	*out++ = *p;
+    }
+    if (quoted) *out++ = '"';
+    *out = '\0';
 }
 
 /*----------------------------------------------------------------------*/
@@ -672,6 +710,24 @@ static void add_param(objectptr obj, char *key, char *value)
     *last = new_param(key, value, FALSE);
 }
 
+/* Add a parameter with a value that is used as it is.  These are only	*/
+/* needed to write the drawing as an xschem file again.			*/
+
+#define KEY_SYMBOL "xschem_symbol"	/* Name of the symbol		*/
+#define KEY_FILE "xschem_file"		/* File that it came from	*/
+#define KEY_EXTRA "xschem_extra"	/* Attributes with no other use	*/
+
+static oparamptr plain_param(char *key, char *value)
+{
+    oparamptr ops = make_new_parameter(key);
+
+    ops->type = XC_STRING;
+    ops->which = P_SUBSTRING;
+    ops->parameter.string = param_string(value);
+    ops->next = NULL;
+    return ops;
+}
+
 static void add_inst_param(objinstptr inst, char *key, char *value)
 {
     oparamptr ops, def = match_param(inst->thisobject, key);
@@ -904,18 +960,165 @@ static void xs_polygon(objectptr obj, XPoint *points, int number, u_short style,
     memcpy(poly->points, points, number * sizeof(XPoint));
 }
 
-/* Color for a layer, using the ones that xschem has for a light	*/
-/* background.  The main layers for drawing use the default color.	*/
+/* Colors of the layers, which are the ones that xschem has for a light	*/
+/* background, or close to it.  Layer 3 is for text, which is drawn in	*/
+/* the default color.							*/
+
+#define NUM_LAYERS 22
+#define TEXT_LAYER 3
+#define DRAW_LAYER 4		/* Anything that is not a wire or text */
+
+static char *layer_name[NUM_LAYERS] = {"#ffffff", "#0044ee", "#aaaaaa", NULL,
+	"#229900", "#bb2200", "#00ccee", "#ff0000", "#888800", "#00aaaa",
+	"#880088", "#00aa00", "#0000cc", "#666600", "#557755", "#ee6633",
+	"#7ccc40", "#00ccaa", "#ce0097", "#d2d46b", "#ef6158", "#fdb200"};
+
+/* Fill of each layer, where xschem has a pattern.  0 is no fill, 8 is	*/
+/* solid, and the others are stipple patterns from light to dark.	*/
+
+static u_char layer_fill[NUM_LAYERS] = {8, 8, 0, 2, 8, 8, 1, 1, 1, 1, 8, 1, 1,
+	2, 0, 1, 1, 0, 4, 0, 0, 0};
 
 static int layer_color(int layer)
 {
-    static char *name[] = {NULL, NULL, NULL, NULL, NULL, "#bb2200", "#00ccee",
-	"#ff0000", "#888800", "#00aaaa", "#880088", "#00aa00", "#0000cc",
-	"#666600", "#557755", "#aa2222", "#7ccc40", "#00ccaa", "#ce0097",
-	"#d2d46b", "#ef6158", "#fdb200"};
+    if (layer < 0 || layer >= NUM_LAYERS || layer_name[layer] == NULL)
+	return DEFAULTCOLOR;
+    return addnewcolorentry(xc_alloccolor(layer_name[layer]));
+}
 
-    if (layer < 0 || layer > 21 || name[layer] == NULL) return DEFAULTCOLOR;
-    return addnewcolorentry(xc_alloccolor(name[layer]));
+/* Style of a filled box, polygon, or arc.  "use_color" is FALSE for the */
+/* symbol of a component, which is drawn in one color and without any	*/
+/* patterns, so that text which is inside of it can be read.  Only boxes */
+/* are filled if there is no "fill" attribute.				*/
+
+static u_short fill_style(record *rec, Boolean use_color)
+{
+    char *fill = get_attrib(rec->attr, "fill");
+    int level;
+
+    if (fill != NULL && !strcmp(fill, "full")) return FILLED | FILLSOLID;
+    if (fill == NULL && (rec->type != 'B' || !use_color)) return 0;
+    if (fill != NULL && (!strcmp(fill, "false") || !strcmp(fill, "0"))) return 0;
+    if (!use_color) return (rec->type == 'B') ? 0 : (FILLED | FILLSOLID);
+    if (rec->layer < 0 || rec->layer >= NUM_LAYERS) return 0;
+    level = layer_fill[rec->layer];
+    return (level == 0) ? 0 : (FILLED | ((level - 1) * STIP0));
+}
+
+/* Draw a polygon with the attribute "bezier".  Each point other than	*/
+/* the ends is the control point of a quadratic curve, and the curves	*/
+/* meet halfway between them.						*/
+
+static void draw_bezier(objectptr obj, record *rec, double dx, double dy,
+	u_short style, int color)
+{
+    pathptr *newpath;
+    splineptr curve;
+    double p[3][2];
+    int i, j, k, n = rec->number / 2;
+
+    NEW_PATH(newpath, obj);
+    pathdefaults(*newpath, 0, 0);
+    (*newpath)->style = style;
+    (*newpath)->width = 1.0;
+    (*newpath)->color = color;
+    (*newpath)->plist = (genericptr *)malloc((n - 2) * sizeof(genericptr));
+
+    for (i = 0; i < n - 2; i++) {
+	for (k = 0; k < 2; k++) {
+	    for (j = 0; j < 3; j++) p[j][k] = rec->v[2 * (i + j) + k];
+	    if (i > 0) p[0][k] = (p[0][k] + p[1][k]) / 2;
+	    if (i < n - 3) p[2][k] = (p[1][k] + p[2][k]) / 2;
+	}
+	curve = (splineptr)malloc(sizeof(spline));
+	curve->type = SPLINE;
+	splinedefaults(curve, 0, 0);
+	curve->style = style;
+	curve->width = 1.0;
+	curve->color = color;
+	for (j = 0; j < 4; j++) {
+	    double x, y;
+
+	    if (j == 0 || j == 3) {
+		x = p[j ? 2 : 0][0];
+		y = p[j ? 2 : 0][1];
+	    }
+	    else {
+		x = (p[(j == 1) ? 0 : 2][0] + 2 * p[1][0]) / 3;
+		y = (p[(j == 1) ? 0 : 2][1] + 2 * p[1][1]) / 3;
+	    }
+	    curve->ctrl[j].x = to_xc(x + dx);
+	    curve->ctrl[j].y = to_xc(-y + dy);
+	}
+	calcspline(curve);
+	*((*newpath)->plist + i) = (genericptr)curve;
+    }
+    (*newpath)->parts = n - 2;
+}
+
+/* Draw an image, which is a box with the contents of an image file in	*/
+/* an attribute.  Returns FALSE if it can't be read.			*/
+
+static Boolean draw_image(objectptr obj, record *rec, double dx, double dy)
+{
+    static int number = 0;
+    char *data = get_attrib(rec->attr, "image_data"), *filename, name[32];
+    graphicptr *gp;
+    Imagedata *iptr;
+    FILE *fp;
+    int width, height, x, y, rgb[3];
+
+    if (data == NULL) return FALSE;
+#ifndef HAVE_CAIRO
+    if (dpy == NULL) return FALSE;
+#endif
+    filename = call_tcl("xcircuit::xschem::image", data, NULL);
+    if (filename == NULL) return FALSE;
+    fp = fopen(filename, "r");
+    if (fp != NULL) unlink(filename);
+    free(filename);
+    if (fp == NULL) return FALSE;
+    if (fscanf(fp, "P6 %d %d 255", &width, &height) != 2 || width < 1 ||
+		height < 1 || width > 10000 || height > 10000) {
+	fclose(fp);
+	return FALSE;
+    }
+    fgetc(fp);
+
+    sprintf(name, "xschem_image%d", ++number);
+    iptr = addnewimage(name, width, height);
+    for (y = 0; y < height; y++)
+	for (x = 0; x < width; x++) {
+	    rgb[0] = fgetc(fp);
+	    rgb[1] = fgetc(fp);
+	    rgb[2] = fgetc(fp);
+	    xcImagePutPixel(iptr->image, x, y, rgb[0], rgb[1], rgb[2]);
+	}
+    fclose(fp);
+    iptr->refcount++;
+
+    NEW_GRAPHIC(gp, obj);
+    if (strstr(get_attrib(rec->attr, "flags"), "unscaled")) {
+	(*gp)->position.x = to_xc(rec->v[0] + width / 2.0 + dx);
+	(*gp)->position.y = to_xc(-rec->v[1] - height / 2.0 + dy);
+	(*gp)->scale = XS_SCALE;
+    }
+    else {
+	(*gp)->position.x = to_xc((rec->v[0] + rec->v[2]) / 2 + dx);
+	(*gp)->position.y = to_xc(-(rec->v[1] + rec->v[3]) / 2 + dy);
+	(*gp)->scale = fabs(rec->v[2] - rec->v[0]) * XS_SCALE / width;
+    }
+    (*gp)->rotation = 0.0;
+    (*gp)->color = DEFAULTCOLOR;
+    (*gp)->passed = NULL;
+    (*gp)->source = iptr->image;
+#ifndef HAVE_CAIRO
+    (*gp)->target = NULL;
+    (*gp)->trot = 0.0;
+    (*gp)->tscale = 0;
+    (*gp)->clipmask = (Pixmap)NULL;
+#endif
+    return TRUE;
 }
 
 /* A line, or a wire, of two points */
@@ -1003,18 +1206,19 @@ static void draw_segments(objectptr obj, segment *seg, int number, Boolean in_pa
 }
 
 /* Draw the lines, boxes, polygons and arcs in a file.  "dx" and "dy"	*/
-/* are added to all coordinates.  Returns the number of items drawn.	*/
+/* are added to all coordinates.  Colors are only used if "use_color" is */
+/* TRUE.  Returns the number of items drawn.				*/
 
 static int draw_graphics(objectptr obj, xsfile *file, double dx, double dy,
-	Boolean is_page)
+	Boolean is_page, Boolean use_color)
 {
     segment *seg;
     record *rec;
     XPoint *points, box[4];
     arcptr *newarc;
     u_short style;
-    char *fill;
-    int i, j, n, nseg = 0, count = 0;
+    char *flags;
+    int i, j, n, color, nseg = 0, count = 0;
 
     seg = (segment *)malloc((file->number + 1) * sizeof(segment));
 
@@ -1024,13 +1228,18 @@ static int draw_graphics(objectptr obj, xsfile *file, double dx, double dy,
 	if (attrib_is(rec->attr, "symbol_ignore", "true") && !is_page) continue;
 	if (rec->type == 'B' && rec->layer == PIN_LAYER &&
 			get_attrib(rec->attr, "name") != NULL) continue;
-	fill = get_attrib(rec->attr, "flags");
-	if (fill != NULL && (strstr(fill, "graph") || strstr(fill, "image"))) {
+	flags = get_attrib(rec->attr, "flags");
+	if (flags != NULL && strstr(flags, "image")) {
+	    if (draw_image(obj, rec, dx, dy)) count++;
+	    else num_images++;
+	    continue;
+	}
+	if (flags != NULL && strstr(flags, "graph")) {
 	    num_graphs++;
 	    continue;
 	}
 	count++;
-	fill = get_attrib(rec->attr, "fill");
+	color = use_color ? layer_color(rec->layer) : DEFAULTCOLOR;
 	style = (get_attrib(rec->attr, "dash") != NULL &&
 		atoi(get_attrib(rec->attr, "dash")) > 0) ? DASHED : NORMAL;
 
@@ -1051,13 +1260,22 @@ static int draw_graphics(objectptr obj, xsfile *file, double dx, double dy,
 		box[2].x = box[3].x = to_xc(rec->v[2] + dx);
 		box[0].y = box[3].y = to_xc(-rec->v[1] + dy);
 		box[1].y = box[2].y = to_xc(-rec->v[3] + dy);
-		if (fill != NULL && !strcmp(fill, "full")) style |= FILLED | FILLSOLID;
-		xs_polygon(obj, box, 4, style, 1.0, is_page ?
-			layer_color(rec->layer) : DEFAULTCOLOR, is_page);
+		style |= fill_style(rec, use_color);
+		xs_polygon(obj, box, 4, style, 1.0, color, is_page);
 		break;
 	    case 'P':
 		n = rec->number / 2;
 		if (n < 2) break;
+		if (n > 2 && (attrib_is(rec->attr, "bezier", "1") ||
+			attrib_is(rec->attr, "bezier", "true"))) {
+		    if (rec->v[0] != rec->v[2 * n - 2] ||
+				rec->v[1] != rec->v[2 * n - 1])
+			style |= UNCLOSED;
+		    else
+			style |= fill_style(rec, use_color);
+		    draw_bezier(obj, rec, dx, dy, style, color);
+		    break;
+		}
 		points = (XPoint *)malloc(n * sizeof(XPoint));
 		for (j = 0; j < n; j++) {
 		    points[j].x = to_xc(rec->v[2 * j] + dx);
@@ -1065,13 +1283,11 @@ static int draw_graphics(objectptr obj, xsfile *file, double dx, double dy,
 		}
 		if (n > 3 && same_point(points, points + n - 1)) {
 		    n--;
-		    if (fill != NULL && strcmp(fill, "false"))
-			style |= FILLED | FILLSOLID;
+		    style |= fill_style(rec, use_color);
 		}
 		else
 		    style |= UNCLOSED;
-		xs_polygon(obj, points, n, style, 1.0, is_page ?
-			layer_color(rec->layer) : DEFAULTCOLOR, is_page);
+		xs_polygon(obj, points, n, style, 1.0, color, is_page);
 		free(points);
 		break;
 	    case 'A':
@@ -1083,19 +1299,18 @@ static int draw_graphics(objectptr obj, xsfile *file, double dx, double dy,
 		if (rec->v[4] >= 360.0) {
 		    (*newarc)->angle1 = 0;
 		    (*newarc)->angle2 = 360;
-		    if (fill != NULL && strcmp(fill, "false"))
-			style |= FILLED | FILLSOLID;
+		    style |= fill_style(rec, use_color);
 		}
 		else
 		    style |= UNCLOSED;
 		(*newarc)->style = style;
 		(*newarc)->width = 1.0;
-		(*newarc)->color = is_page ? layer_color(rec->layer) : DEFAULTCOLOR;
+		(*newarc)->color = color;
 		calcarc(*newarc);
 		break;
 	}
     }
-    draw_segments(obj, seg, nseg, is_page, is_page);
+    draw_segments(obj, seg, nseg, is_page, use_color);
     free(seg);
     return count;
 }
@@ -1145,6 +1360,9 @@ static void get_pins(xssymbol *sym, xsfile *file)
 	pin->name = evaluate(name);
 	pin->x = (rec->v[0] + rec->v[2]) / 2;
 	pin->y = (rec->v[1] + rec->v[3]) / 2;
+	order = get_attrib(rec->attr, "dir");
+	pin->dir = (order == NULL) ? 'b' : !strcmp(order, "in") ? 'i' :
+		!strcmp(order, "out") ? 'o' : 'b';
 	pin->ignore = is_true(get_attrib(rec->attr, "spice_ignore"));
 	order = get_attrib(rec->attr, "sim_pinnumber");
 	pin->order = (order == NULL) ? 0 : atoi(order);
@@ -1413,7 +1631,16 @@ static void make_symbol(xssymbol *sym, xsfile *file, char *dir)
     obj->schemtype = (sym->class == SYM_NOCONN) ? TRIVIAL : SYMBOL;
     sym->obj = obj;
 
-    count = draw_graphics(obj, file, 0, 0, FALSE);
+    if (sym->filename != NULL) {
+	obj->params = plain_param(KEY_SYMBOL, sym->ref);
+	obj->params->next = plain_param(KEY_FILE, sym->filename);
+	if (sym->class == SYM_DEVICE)
+	    obj->params->next->next = plain_param(KEY_EXTRA, "");
+    }
+
+    /* A symbol without pins is not a component, so it keeps its colors */
+
+    count = draw_graphics(obj, file, 0, 0, FALSE, (sym->npins == 0) ? TRUE : FALSE);
 
     if (sym->class == SYM_DEVICE) {
 	make_params(sym, file);
@@ -1427,6 +1654,8 @@ static void make_symbol(xssymbol *sym, xsfile *file, char *dir)
 	    lab = xs_label(obj, NORMAL, to_xc(rec->v[0]), to_xc(-rec->v[1]),
 			anchor, rec->v[5] * XS_TEXT);
 	    lab->rotation = angle;
+	    text = get_attrib(rec->attr, "layer");
+	    if (sym->npins == 0 && text != NULL) lab->color = layer_color(atoi(text));
 	    if (is_result(sym, rec)) {
 		oparamptr *last;
 
@@ -1467,6 +1696,7 @@ static void make_symbol(xssymbol *sym, xsfile *file, char *dir)
 	    count++;
 	}
 	if (count == 0) {
+	    reset(obj, DESTROY);
 	    free(obj);
 	    sym->obj = NULL;
 	    return;
@@ -1508,6 +1738,7 @@ static void make_symbol(xssymbol *sym, xsfile *file, char *dir)
 	}
     }
 
+    if (comparing) return;
     add_to_library(obj);
     inst = addtoinstlist(user_library(), obj, FALSE);
     calcbbox(inst);
@@ -1615,11 +1846,14 @@ static xssymbol *get_symbol(char *ref, char *dir, attrib *attr, xsfile *embedded
     sym->next = symbols;
     symbols = sym;
     strcpy(sym->name, name);
+    sym->ref = strdup(ref);
+    if (embedded == NULL && filename != NULL) sym->filename = strdup(filename);
 
     if (file == NULL && filename != NULL && strstr(filename, ".sch") == NULL)
 	file = read_file(filename);
     if (file == NULL) {
-	Fprintf(stderr, "Warning:  xschem symbol \"%s\" was not found\n", ref);
+	if (!comparing)
+	    Fprintf(stderr, "Warning:  xschem symbol \"%s\" was not found\n", ref);
 	sym->class = SYM_MISSING;
 	if (filename != NULL) free(filename);
 	if (alternate != NULL) free(alternate);
@@ -1647,7 +1881,12 @@ static xssymbol *get_symbol(char *ref, char *dir, attrib *attr, xsfile *embedded
     else if (!strcmp(type, "noconn")) sym->class = SYM_NOCONN;
     else if (!strcmp(type, "netlist_commands")) sym->class = SYM_COMMANDS;
     else if (!strcmp(type, "bus_tap")) sym->class = SYM_TAP;
-    else if (!strcmp(type, "launcher")) sym->class = SYM_IGNORE;
+    else if (!strcmp(type, "launcher") && sym->format != NULL) {
+	free(sym->format);		/* Only comments in the netlist */
+	sym->format = NULL;
+    }
+    if (!strcmp(type, "ipin")) sym->dir = 'i';
+    else sym->dir = !strcmp(type, "opin") ? 'o' : 'b';
     if ((sym->class == SYM_PORT || sym->class == SYM_LABEL) && sym->npins == 0)
 	sym->class = SYM_IGNORE;
     if (sym->class == SYM_TAP && sym->npins != 2) sym->class = SYM_IGNORE;
@@ -2058,8 +2297,9 @@ static char *name_index(char *name)
 static void draw_instance(sheet *sh, record *rec, xssymbol *sym)
 {
     objinstptr *newinst, inst;
+    oparamptr ops;
     attrib *attr;
-    char *name, *value, *key, *ptr, letter[2];
+    char *name, *value, *key, *ptr, letter[2], *extra = NULL;
 
     if (sym->obj == NULL) return;
     NEW_OBJINST(newinst, sh->page);
@@ -2087,8 +2327,22 @@ static void draw_instance(sheet *sh, record *rec, xssymbol *sym)
     for (attr = rec->attr; attr != NULL; attr = attr->next) {
 	key = param_key(attr->key);
 	if (key == NULL) continue;
-	if (strcmp(key, "savecurrent"))
+	if (!strcmp(key, "savecurrent")) continue;
+	if (match_param(sym->obj, key) != NULL)
 	    add_inst_param(inst, key, attr->value);
+
+	/* xschem only uses this one if it is in the instance */
+
+	if (match_param(sym->obj, key) == NULL || !strcmp(key, "device_model"))
+	    add_attrib(&extra, attr->key, attr->value);
+    }
+    if (extra != NULL) {
+	if (match_param(sym->obj, KEY_EXTRA) != NULL) {
+	    ops = plain_param(KEY_EXTRA, extra);
+	    ops->next = inst->params;
+	    inst->params = ops;
+	}
+	free(extra);
     }
 
     /* This one adds another line to the netlist */
@@ -2119,6 +2373,34 @@ static void draw_instance(sheet *sh, record *rec, xssymbol *sym)
 	if (is_true(value) || !strcmp(value, "short")) inst->style |= INST_NONETLIST;
 	free(value);
     }
+}
+
+/* Which way each port goes is not shown in xcircuit.  Remember it, in	*/
+/* case the schematic is written as an xschem file again.		*/
+
+typedef struct _portdir {
+    objectptr page;
+    char *name;
+    char dir;
+    struct _portdir *next;
+} portdir;
+
+static portdir *ports = NULL;
+
+static void save_direction(objectptr page, char *name, char dir)
+{
+    portdir *port;
+
+    for (port = ports; port != NULL; port = port->next)
+	if (port->page == page && !strcmp(port->name, name)) break;
+    if (port == NULL) {
+	port = (portdir *)malloc(sizeof(portdir));
+	port->page = page;
+	port->name = strdup(name);
+	port->next = ports;
+	ports = port;
+    }
+    port->dir = dir;
 }
 
 /* Draw a dot where three or more wires meet */
@@ -2344,10 +2626,11 @@ static void add_name(char ***list, int *number, char *name)
     (*list)[(*number)++] = strdup(name);
 }
 
-/* Draw the schematic in "file" on the current page.  If "parent" is not */
-/* NULL then it is the symbol that this is the schematic of.		*/
+/* Draw the schematic in "file" on a page.  If "parent" is not NULL then */
+/* it is the symbol that this is the schematic of.			*/
 
-static Boolean draw_schematic(xsfile *file, char *filename, xssymbol *parent)
+static Boolean draw_schematic(objectptr page, xsfile *file, char *filename,
+	xssymbol *parent)
 {
     sheet sh;
     record *rec;
@@ -2363,7 +2646,7 @@ static Boolean draw_schematic(xsfile *file, char *filename, xssymbol *parent)
     Boolean has_bus = FALSE;
 
     memset(&sh, 0, sizeof(sheet));
-    sh.page = topobject;
+    sh.page = page;
     sh.is_top = (parent == NULL) ? TRUE : FALSE;
     sh.number = 1;
     if (!find_origin(file, &sh.dx, &sh.dy, &sh.below)) {
@@ -2399,7 +2682,7 @@ static Boolean draw_schematic(xsfile *file, char *filename, xssymbol *parent)
 	}
     }
 
-    draw_graphics(sh.page, file, sh.dx, sh.dy, TRUE);
+    draw_graphics(sh.page, file, sh.dx, sh.dy, TRUE, TRUE);
 
     /* Text */
 
@@ -2489,6 +2772,8 @@ static Boolean draw_schematic(xsfile *file, char *filename, xssymbol *parent)
 		if (name == NULL) name = get_attrib(sym->templ, "lab");
 		if (name == NULL || *name == '\0') break;
 		value = evaluate(name);
+		if (sym->class == SYM_PORT && !comparing)
+		    save_direction(sh.page, value, sym->dir);
 		find_label_text(sym, dir, rec->embedded, &spot);
 		instance_point(rec, sym->pin[0].x, sym->pin[0].y, &x, &y);
 		if (has_bus && strpbrk(value, "[,*") == NULL &&
@@ -2642,7 +2927,7 @@ Boolean importxschem(char *filename)
 	while (xc_variable_expand(path, STRSIZE - 1));
     }
 
-    num_graphs = num_missing = num_shorted = num_pages = 0;
+    num_graphs = num_images = num_missing = num_shorted = num_pages = 0;
     free(call_tcl("xcircuit::xschem::start", path, NULL));
     check_symbols();
 
@@ -2685,7 +2970,7 @@ Boolean importxschem(char *filename)
 	startpage = areawin->page;
     }
 
-    if (draw_schematic(file, path, NULL)) {
+    if (draw_schematic(topobject, file, path, NULL)) {
 	finish_page(name);
 	pages = (short *)malloc(sizeof(short));
 	pages[num_pages++] = startpage;
@@ -2702,7 +2987,7 @@ Boolean importxschem(char *filename)
 	    sym->loaded = TRUE;
 	    if ((subfile = read_file(sym->schematic)) == NULL) continue;
 	    go_to_blank_page(startpage);
-	    if (draw_schematic(subfile, sym->schematic, sym)) {
+	    if (draw_schematic(topobject, subfile, sym->schematic, sym)) {
 		schemassoc(topobject, sym->obj);
 		finish_page(NULL);
 		pages = (short *)realloc(pages, (num_pages + 1) * sizeof(short));
@@ -2750,8 +3035,11 @@ Boolean importxschem(char *filename)
     composelib(LIBRARY + user_library());
 
     if (num_graphs > 0)
-	Fprintf(stdout, "Left out %d waveform graph%s or image%s.\n", num_graphs,
-		(num_graphs > 1) ? "s" : "", (num_graphs > 1) ? "s" : "");
+	Fprintf(stdout, "Left out %d waveform graph%s.\n", num_graphs,
+		(num_graphs > 1) ? "s" : "");
+    if (num_images > 0)
+	Fprintf(stdout, "Left out %d image%s that could not be read.\n", num_images,
+		(num_images > 1) ? "s" : "");
     if (num_missing > 0)
 	Fprintf(stdout, "Left out %d symbol%s that could not be found.\n",
 		num_missing, (num_missing > 1) ? "s" : "");
@@ -2760,6 +3048,2355 @@ Boolean importxschem(char *filename)
 		(num_pages == 1) ? "" : "s");
     free_file(file);
     free(path);
+    return result;
+}
+
+/*----------------------------------------------------------------------*/
+/* Write a schematic for xschem						*/
+/*									*/
+/* A page becomes a ".sch" file.  A symbol that was read from xschem and */
+/* has not been changed is used again.  Otherwise, a ".sym" file is	*/
+/* written next to the schematic.  Anything that has no use in a circuit */
+/* is drawn on the page itself, because it can have any angle or scale	*/
+/* that way.								*/
+/*----------------------------------------------------------------------*/
+
+/* A string that grows as needed */
+
+typedef struct {
+    char *text;
+    int len, size;
+} textbuf;
+
+static void put_text(textbuf *buf, char *text, int len)
+{
+    if (len < 0) len = strlen(text);
+    if (buf->len + len + 1 > buf->size) {
+	buf->size = 2 * (buf->len + len) + 64;
+	buf->text = (char *)realloc(buf->text, buf->size);
+    }
+    memcpy(buf->text + buf->len, text, len);
+    buf->len += len;
+    buf->text[buf->len] = '\0';
+}
+
+/* The string becomes the property of the caller */
+
+static char *take_text(textbuf *buf)
+{
+    char *text = (buf->text == NULL) ? strdup("") : buf->text;
+
+    memset(buf, 0, sizeof(textbuf));
+    return text;
+}
+
+/* Location on an object to location on the page, as in UPreMultCTM() */
+
+typedef struct {
+    double a, b, c, d, e, f;
+} affine;
+
+static affine place_object(affine *m, XPoint position, double scale, double angle)
+{
+    double sine = sin(angle * RADFAC), cosine = cos(angle * RADFAC);
+    double size = fabs(scale);
+    affine new;
+
+    new.a = m->a * scale * cosine - m->b * scale * sine;
+    new.b = m->a * size * sine + m->b * size * cosine;
+    new.c = m->a * position.x + m->b * position.y + m->c;
+    new.d = m->d * scale * cosine - m->e * scale * sine;
+    new.e = m->d * size * sine + m->e * size * cosine;
+    new.f = m->d * position.x + m->e * position.y + m->f;
+    return new;
+}
+
+/* The opposite of to_xc().  Coordinates in xschem are nearly always	*/
+/* integers, and those give back the original value.			*/
+
+static double from_xc(double value)
+{
+    double whole;
+
+    value = floor(value + 0.5);
+    whole = floor(value / XS_SCALE + 0.5);
+    return (lround(whole * XS_SCALE) == lround(value)) ? whole : value / XS_SCALE;
+}
+
+static void xs_point(affine *m, double x, double y, double *rx, double *ry)
+{
+    *rx = from_xc(m->a * x + m->b * y + m->c);
+    *ry = -from_xc(m->d * x + m->e * y + m->f);
+    if (*ry == 0) *ry = 0;		/* Not "-0" */
+}
+
+/* A symbol that is used by the drawing */
+
+typedef struct _symref {
+    objectptr obj;
+    double scale;
+    char *variant;		/* Numeric parameters which change it	*/
+    char *format;		/* Format, if it belongs to an instance	*/
+    char *ref;			/* Name to use in the schematic		*/
+    char name[80];		/* Name of the files, if any		*/
+    xssymbol *sym;		/* Original symbol, or NULL		*/
+    Boolean copied;		/* The symbol is in the same directory	*/
+    Boolean write_sch;		/* Its schematic has to be written	*/
+    Boolean written;
+    struct _symref *next;
+} symref;
+
+/* What is being written */
+
+typedef struct {
+    FILE *fp;
+    char *dir;			/* Directory of the file		*/
+    symref *refs;
+    char **names;		/* Device names used in this schematic	*/
+    int number;
+    char **ports;		/* Names of the ports in this schematic	*/
+    int nports;
+    int code, labels;		/* For the names of these symbols	*/
+    int nrotated, nscaled, nimages, nsheets, nsymbols;
+} outfile;
+
+static symref *find_ref(outfile *, objinstptr);
+
+/*----------------------------------------------------------------------*/
+/* Text and parameters							*/
+/*----------------------------------------------------------------------*/
+
+/* Write a string in braces */
+
+static void write_braces(FILE *fp, char *text)
+{
+    fputc('{', fp);
+    for (; text != NULL && *text != '\0'; text++) {
+	if (*text == '\\' || *text == '{' || *text == '}') fputc('\\', fp);
+	fputc(*text, fp);
+    }
+    fputc('}', fp);
+}
+
+/* Characters that are not ASCII are written in UTF-8.  Those in the	*/
+/* symbol font are written as the name of the letter.			*/
+
+static void put_char(textbuf *buf, u_char c, Boolean is_symbol)
+{
+    static char *greek[] = {"Alpha", "Beta", "Chi", "Delta", "Epsilon", "Phi",
+	"Gamma", "Eta", "Iota", "theta", "Kappa", "Lambda", "Mu", "Nu", "Omicron",
+	"Pi", "Theta", "Rho", "Sigma", "Tau", "Upsilon", "sigma", "Omega", "Xi",
+	"Psi", "Zeta"};
+    char text[12];
+
+    if (is_symbol && isalpha(c) && c < 128) {
+	/* Units are the most common use of these two */
+	if (c == 'm') strcpy(text, "u");
+	else if (c == 'W') strcpy(text, "Ohm");
+	else {
+	    strcpy(text, greek[toupper(c) - 'A']);
+	    if (islower(c)) *text = tolower(*text);
+	}
+    }
+    else if (c < 128) sprintf(text, "%c", c);
+    else if (is_symbol) strcpy(text, "?");
+    else sprintf(text, "%c%c", 0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    put_text(buf, text, -1);
+}
+
+/* Get plain text from a string.  For a drawing, "inst" gives the values */
+/* of the parameters.  If "keys" is TRUE then put in "@{name}" for each	*/
+/* parameter instead.							*/
+
+static void string_text(textbuf *buf, stringpart *string, objinstptr inst,
+	Boolean keys)
+{
+    stringpart *part = string;
+    char *text;
+    Boolean is_symbol = FALSE;
+
+    while (part != NULL) {
+	switch (part->type) {
+	    case TEXT_STRING:
+		for (text = part->data.string; text != NULL && *text != '\0'; text++)
+		    put_char(buf, (u_char)*text, is_symbol);
+		break;
+	    case FONT_NAME:
+		is_symbol = (part->data.font < fontcount &&
+			!strcmp(fonts[part->data.font].family, "Symbol")) ? TRUE : FALSE;
+		break;
+	    case SUBSCRIPT: case SUPERSCRIPT:
+		if (part->nextpart == NULL || part->nextpart->type != TEXT_STRING ||
+			part->nextpart->data.string == NULL ||
+			*part->nextpart->data.string != areawin->buschar)
+		    put_text(buf, (part->type == SUBSCRIPT) ? "_" : "^", 1);
+		break;
+	    case RETURN:
+		put_text(buf, "\n", 1);
+		break;
+	    case TABFORWARD:
+		put_text(buf, " ", 1);
+		break;
+	    case PARAM_START:
+		if (keys) {
+		    put_text(buf, "@{", 2);
+		    put_text(buf, part->data.string, -1);
+		    put_text(buf, "}", 1);
+		}
+		break;
+	}
+	part = keys ? part->nextpart : nextstringpart(part, inst);
+    }
+}
+
+static char *plain_text(stringpart *string, objinstptr inst, Boolean keys)
+{
+    textbuf buf;
+
+    memset(&buf, 0, sizeof(textbuf));
+    string_text(&buf, string, inst, keys);
+    return take_text(&buf);
+}
+
+/* The value of a parameter as text */
+
+static char *param_text(objinstptr inst, oparamptr ops)
+{
+    char *text;
+
+    switch (ops->type) {
+	case XC_STRING:
+	    return plain_text(ops->parameter.string, inst, FALSE);
+	case XC_EXPR:
+	    text = evaluate_expr(inst->thisobject, ops, inst);
+	    return (text == NULL) ? strdup("") : text;
+    }
+    text = (char *)malloc(30);
+    if (ops->type == XC_INT) sprintf(text, "%d", ops->parameter.ivalue);
+    else sprintf(text, "%g", ops->parameter.fvalue);
+    return text;
+}
+
+/* The value of a parameter of a symbol that was made from an xschem	*/
+/* symbol.  An expression is returned as it was in the xschem file.	*/
+
+static char *original_text(objinstptr inst, char *key)
+{
+    oparamptr def = match_param(inst->thisobject, key);
+    oparamptr ops = match_instance_param(inst, key);
+    char *text, *start = "xcircuit::xsexpr {";
+
+    if (def == NULL) return NULL;
+    if (ops == NULL) ops = def;
+    else if (def->type == XC_EXPR && ops->type == XC_STRING)
+	ops = def;		/* This is only the last result */
+
+    if (ops->type == XC_EXPR && !strncmp(ops->parameter.expr, start, strlen(start))) {
+	text = strdup(ops->parameter.expr + strlen(start));
+	if (*text != '\0') text[strlen(text) - 1] = '\0';
+	return text;
+    }
+    return param_text(inst, ops);
+}
+
+static char *object_param(objectptr obj, char *key)
+{
+    oparamptr ops = match_param(obj, key);
+
+    if (ops == NULL || ops->type != XC_STRING) return NULL;
+    return plain_text(ops->parameter.string, NULL, TRUE);
+}
+
+/* Name of an object without the name of its library */
+
+static char *bare_name(objectptr obj)
+{
+    char *name = strstr(obj->name, "::");
+
+    return (name == NULL) ? obj->name : name + 2;
+}
+
+/* If this is a label for the SPICE netlist, return the text after the	*/
+/* colon.  "order" is set to its place in the netlist, where 0 is the	*/
+/* start of the file.							*/
+
+static char *spice_text(labelptr lab, char *text, int *order)
+{
+    char *end;
+
+    if (lab->pin != INFO || strncmp(text, "spice", 5)) return NULL;
+    text += 5;
+    *order = 1;
+    if (*text == '@') {
+	*order = 0;
+	for (text++; isdigit(*text); text++);
+    }
+    else if (*text == '-' || isdigit(*text)) {
+	*order = strtol(text, &end, 10);
+	text = end;
+    }
+    return (*text == ':') ? text + 1 : NULL;
+}
+
+/* Text for the start of the netlist.  "%F" and a file name puts in the	*/
+/* contents of the file, for which there is ".include" in SPICE.	*/
+/* Otherwise, a percent sign is doubled.  Returns an allocated string.	*/
+
+static char *header_text(char *text)
+{
+    char *result, *out, *file, name[STRSIZE];
+
+    if ((file = strstr(text, "%F")) != NULL || (file = strstr(text, "%f")) != NULL) {
+	file += 2 + strspn(file + 2, " \"");
+	snprintf(name, STRSIZE, "%.*s", (int)strcspn(file, " \"\n"), file);
+	xc_tilde_expand(name, STRSIZE - 1);
+	while (xc_variable_expand(name, STRSIZE - 1));
+	result = (char *)malloc(strlen(name) + 10);
+	sprintf(result, ".include %s", name);
+	return result;
+    }
+    result = out = (char *)malloc(strlen(text) + 1);
+    for (; *text != '\0'; text++) {
+	if (*text == '%' && *(text + 1) == '%') text++;
+	*out++ = *text;
+    }
+    *out = '\0';
+    return result;
+}
+
+/*----------------------------------------------------------------------*/
+/* Drawing								*/
+/*----------------------------------------------------------------------*/
+
+/* The layer with the color which is the most like this one */
+
+static int color_layer(int color, int layer)
+{
+    int i, best = layer;
+    unsigned int rgb;
+    double r, g, b, diff, least = 1e30;
+
+    if (color == DEFAULTCOLOR || color < 0 || color >= number_colors) return layer;
+    for (i = 0; i < NUM_LAYERS; i++) {
+	if (layer_name[i] == NULL) continue;
+	sscanf(layer_name[i] + 1, "%x", &rgb);
+	r = (rgb >> 16) - (colorlist[color].color.red >> 8);
+	g = ((rgb >> 8) & 0xff) - (colorlist[color].color.green >> 8);
+	b = (rgb & 0xff) - (colorlist[color].color.blue >> 8);
+	diff = r * r + g * g + b * b;
+	if (diff < least) {
+	    least = diff;
+	    best = i;
+	}
+    }
+
+    /* Black, and close to it, is the default color */
+
+    if (colorlist[color].color.red + colorlist[color].color.green +
+		colorlist[color].color.blue < 0x3000) return layer;
+    return best;
+}
+
+/* Write the attributes for a style */
+
+static void write_style(FILE *fp, int layer, u_short style, Boolean is_box,
+	Boolean bezier)
+{
+    char *space = "";
+    int level;
+
+    fputc('{', fp);
+    if (!(style & UNCLOSED) && (style & FILLED)) {
+	level = 1 + ((style & FILLSOLID) / STIP0);
+	fprintf(fp, "fill=%s", (level > 5 || layer_fill[layer] == 0) ?
+		((level > 2) ? "full" : "false") : (level == 8) ? "full" : "true");
+	space = " ";
+    }
+    else if (is_box) {
+	fprintf(fp, "fill=false");
+	space = " ";
+    }
+    if (style & (DASHED | DOTTED)) {
+	fprintf(fp, "%sdash=%d", space, (style & DOTTED) ? 2 : 5);
+	space = " ";
+    }
+    if (bezier) fprintf(fp, "%sbezier=true", space);
+    fprintf(fp, "}\n");
+}
+
+/* Write a line, box, or polygon.  "p" has "n" points, and a closed	*/
+/* polygon must have room for one more.					*/
+
+static void write_points(outfile *out, double (*p)[2], int n, int layer,
+	u_short style, Boolean bezier)
+{
+    Boolean is_box = FALSE;
+    int i;
+
+    if (n < 2) return;
+    if (style & UNCLOSED) {
+	if (n == 2) {
+	    fprintf(out->fp, "L %d %.10g %.10g %.10g %.10g ", layer,
+			p[0][0], p[0][1], p[1][0], p[1][1]);
+	    write_style(out->fp, layer, style, FALSE, FALSE);
+	    return;
+	}
+    }
+    else {
+	if (n == 4 && !bezier)
+	    is_box = ((p[0][0] == p[1][0] && p[1][1] == p[2][1] &&
+			p[2][0] == p[3][0] && p[3][1] == p[0][1]) ||
+			(p[0][1] == p[1][1] && p[1][0] == p[2][0] &&
+			p[2][1] == p[3][1] && p[3][0] == p[0][0])) ? TRUE : FALSE;
+	if (is_box) {
+	    fprintf(out->fp, "B %d %.10g %.10g %.10g %.10g ", layer,
+			min(p[0][0], p[2][0]), min(p[0][1], p[2][1]),
+			max(p[0][0], p[2][0]), max(p[0][1], p[2][1]));
+	    write_style(out->fp, layer, style, TRUE, FALSE);
+	    return;
+	}
+	if (p[0][0] != p[n - 1][0] || p[0][1] != p[n - 1][1]) {
+	    p[n][0] = p[0][0];
+	    p[n][1] = p[0][1];
+	    n++;
+	}
+    }
+    fprintf(out->fp, "P %d %d ", layer, n);
+    for (i = 0; i < n; i++) fprintf(out->fp, "%.10g %.10g ", p[i][0], p[i][1]);
+    write_style(out->fp, layer, style, FALSE, bezier);
+}
+
+/* Write text.  The box around the text is on one side of the point, or */
+/* centered on it, as given by the anchor.  In xschem, text can be read	*/
+/* either from left to right or from bottom to top.			*/
+
+static void write_text(outfile *out, affine *m, labelptr lab, char *text, int layer)
+{
+    affine place = place_object(m, lab->position, lab->scale, lab->rotation);
+    double x, y, size, along, up, ux, uy, vx, vy, bx, by;
+    int rot, flip, i, tx, ty, tmp;
+    Boolean mono = FALSE, vertical;
+    stringpart *part;
+
+    if (*text == '\0') return;
+    xs_point(m, lab->position.x, lab->position.y, &x, &y);
+    size = sqrt(fabs(place.a * place.e - place.b * place.d)) / XS_TEXT;
+
+    /* Direction in which the text goes, and the direction up from it */
+
+    vertical = (fabs(place.d) > fabs(place.a)) ? TRUE : FALSE;
+    ux = uy = vx = vy = 0;
+    if (vertical) {
+	uy = (place.d > 0) ? 1 : -1;
+	vx = (place.b > 0) ? 1 : -1;
+    }
+    else {
+	ux = (place.a > 0) ? 1 : -1;
+	vy = (place.e > 0) ? 1 : -1;
+    }
+    if (min(fabs(place.a), fabs(place.d)) > 0.02 * size * XS_TEXT) out->nrotated++;
+
+    /* Center of the box, on the page */
+
+    along = (lab->anchor & RIGHT) ? -1 : (lab->anchor & NOTLEFT) ? 0 : 1;
+    up = (lab->anchor & TOP) ? -1 : (lab->anchor & NOTBOTTOM) ? 0 : 1;
+    bx = along * ux + up * vx;
+    by = along * uy + up * vy;
+    along = vertical ? by : bx;
+    up = vertical ? -bx : by;
+
+    /* Find the transformation that place_text() makes this from */
+
+    for (i = 0; i < 8; i++) {
+	rot = i & 3;
+	flip = i >> 2;
+	tx = flip ? -1 : 1;
+	ty = 1;
+	for (tmp = 0; tmp < rot; tmp++) {
+	    int save = tx;
+	    tx = -ty;
+	    ty = save;
+	}
+	if ((rot & 1) != vertical) continue;
+	if (((vertical ? -ty : tx) < 0) != (along < 0)) continue;
+	if (((vertical ? -tx : -ty) > 0) != (up > 0)) continue;
+	break;
+    }
+
+    fprintf(out->fp, "T ");
+    write_braces(out->fp, text);
+    fprintf(out->fp, " %.10g %.10g %d %d %.4g %.4g {", x, y, rot, flip, size, size);
+    for (part = lab->string; part != NULL; part = part->nextpart)
+	if (part->type == FONT_NAME) {
+	    if (part->data.font < fontcount &&
+			!strncmp(fonts[part->data.font].family, "Courier", 7))
+		mono = TRUE;
+	    break;
+	}
+    text = "";
+    if (along == 0) { fprintf(out->fp, "hcenter=true"); text = " "; }
+    if (up == 0) { fprintf(out->fp, "%svcenter=true", text); text = " "; }
+    if (layer != TEXT_LAYER) { fprintf(out->fp, "%slayer=%d", text, layer); text = " "; }
+    if (mono) fprintf(out->fp, "%sfont=Monospace", text);
+    fprintf(out->fp, "}\n");
+}
+
+/* Write an image.  The image has to be upright. */
+
+static void write_image(outfile *out, affine *m, graphicptr gp)
+{
+    affine place = place_object(m, gp->position, gp->scale, gp->rotation);
+    double x, y, w, h;
+    char *filename, *data;
+    u_char r, g, b;
+    FILE *fp;
+    int i, j, width, height;
+
+    for (i = 0; i < xobjs.images; i++)
+	if (xobjs.imagelist[i].image == gp->source) break;
+    width = xcImageGetWidth(gp->source);
+    height = xcImageGetHeight(gp->source);
+    if (place.a <= 0 || place.e <= 0 || fabs(place.b) > 0.01 * place.a ||
+		(i < xobjs.images && xobjs.imagelist[i].filename != NULL &&
+		!strncmp(xobjs.imagelist[i].filename, "gradient", 8))) {
+	out->nimages++;
+	return;
+    }
+
+    filename = call_tcl("xcircuit::xschem::tempfile", NULL, NULL);
+    if (filename == NULL || (fp = fopen(filename, "w")) == NULL) {
+	if (filename != NULL) free(filename);
+	out->nimages++;
+	return;
+    }
+    fprintf(fp, "P6\n%d %d\n255\n", width, height);
+    for (j = 0; j < height; j++)
+	for (i = 0; i < width; i++) {
+	    xcImageGetPixel(gp->source, i, j, &r, &g, &b);
+	    fputc(r, fp);
+	    fputc(g, fp);
+	    fputc(b, fp);
+	}
+    fclose(fp);
+    data = call_tcl("xcircuit::xschem::encode", filename, NULL);
+    unlink(filename);
+    free(filename);
+    if (data == NULL) {
+	out->nimages++;
+	return;
+    }
+    w = place.a * width / 2;
+    h = place.e * height / 2;
+    x = from_xc(place.c - w);
+    y = -from_xc(place.f + h);
+    fprintf(out->fp, "B 2 %.10g %.10g %.10g %.10g {flags=image image_data=%s}\n",
+		x, y, x + from_xc(2 * w), y + from_xc(2 * h), data);
+    free(data);
+}
+
+/* If every part of a path is a curve that came from a quadratic curve,	*/
+/* and they meet halfway between the control points, then return the	*/
+/* number of points in the control polygon.  Otherwise, return 0.	*/
+
+static int find_bezier(pathptr path, affine *m, double (*p)[2])
+{
+    splineptr curve;
+    double c[4][2], q[2], end[2] = {0, 0}, x, y;
+    int i, j, k;
+
+    for (i = 0; i < path->parts; i++) {
+	if (ELEMENTTYPE(*(path->plist + i)) != SPLINE) return 0;
+	curve = TOSPLINE(path->plist + i);
+	for (j = 0; j < 4; j++) {
+	    c[j][0] = curve->ctrl[j].x;
+	    c[j][1] = curve->ctrl[j].y;
+	}
+	for (k = 0; k < 2; k++) {
+	    x = (3 * c[1][k] - c[0][k]) / 2;
+	    y = (3 * c[2][k] - c[3][k]) / 2;
+	    if (fabs(x - y) > 3) return 0;
+	    q[k] = (x + y) / 2;
+	    if (i > 0 && fabs(end[k] - c[0][k]) > 1) return 0;
+	}
+	if (i == 0) xs_point(m, c[0][0], c[0][1], &p[0][0], &p[0][1]);
+	xs_point(m, q[0], q[1], &p[i + 1][0], &p[i + 1][1]);
+	if (i > 0) {
+	    xs_point(m, c[0][0], c[0][1], &x, &y);
+	    if (fabs((p[i][0] + p[i + 1][0]) / 2 - x) > 2 ||
+			fabs((p[i][1] + p[i + 1][1]) / 2 - y) > 2) return 0;
+	}
+	end[0] = c[3][0];
+	end[1] = c[3][1];
+    }
+    xs_point(m, end[0], end[1], &p[i + 1][0], &p[i + 1][1]);
+    return path->parts + 2;
+}
+
+/* Add the points of a polygon, arc, or curve to a list.  Returns the	*/
+/* new number of points.						*/
+
+#define CURVE_POINTS 12
+
+static int add_points(genericptr elem, affine *m, double (*p)[2], int n)
+{
+    double x, y, t, u, start, step;
+    int i, count;
+    polyptr poly;
+    splineptr curve;
+    arcptr arcp;
+
+#define ADD_POINT(px, py) { \
+	xs_point(m, px, py, &p[n][0], &p[n][1]); \
+	if (n == 0 || p[n][0] != p[n - 1][0] || p[n][1] != p[n - 1][1]) n++; \
+    }
+
+    switch (ELEMENTTYPE(elem)) {
+	case POLYGON:
+	    poly = TOPOLY(&elem);
+	    for (i = 0; i < poly->number; i++)
+		ADD_POINT(poly->points[i].x, poly->points[i].y);
+	    break;
+	case SPLINE:
+	    curve = TOSPLINE(&elem);
+	    for (i = 0; i <= CURVE_POINTS; i++) {
+		t = (double)i / CURVE_POINTS;
+		u = 1 - t;
+		x = u * u * u * curve->ctrl[0].x + 3 * u * u * t * curve->ctrl[1].x +
+			3 * u * t * t * curve->ctrl[2].x + t * t * t * curve->ctrl[3].x;
+		y = u * u * u * curve->ctrl[0].y + 3 * u * u * t * curve->ctrl[1].y +
+			3 * u * t * t * curve->ctrl[2].y + t * t * t * curve->ctrl[3].y;
+		ADD_POINT(x, y);
+	    }
+	    break;
+	case ARC:
+	    arcp = TOARC(&elem);
+	    count = 4 * CURVE_POINTS;
+	    start = arcp->angle1;
+	    step = (arcp->angle2 - arcp->angle1) / count;
+	    for (i = 0; i <= count; i++) {
+		t = (start + i * step) * RADFAC;
+		ADD_POINT(arcp->position.x + abs(arcp->radius) * cos(t),
+			arcp->position.y + arcp->yaxis * sin(t));
+	    }
+	    break;
+    }
+    return n;
+}
+
+static int count_points(genericptr elem)
+{
+    if (ELEMENTTYPE(elem) == POLYGON) return TOPOLY(&elem)->number;
+    return 4 * CURVE_POINTS + 1;
+}
+
+/* Draw one element that is not a part of the circuit.  "color" is used	*/
+/* for elements that have no color of their own.			*/
+
+static void write_element(outfile *out, genericptr elem, affine *m, int color,
+	objinstptr parent)
+{
+    double (*p)[2], x, y, x1, y1, radius, angle, sweep;
+    pathptr path;
+    arcptr arcp;
+    labelptr lab;
+    objinstptr inst;
+    genericptr *gen;
+    affine place;
+    u_short style;
+    char *text;
+    int i, n, layer;
+
+    if (elem->color != DEFAULTCOLOR) color = elem->color;
+    layer = color_layer(color, DRAW_LAYER);
+
+    switch (ELEMENTTYPE(elem)) {
+	case POLYGON: case SPLINE:
+	    style = (ELEMENTTYPE(elem) == POLYGON) ? TOPOLY(&elem)->style :
+			TOSPLINE(&elem)->style;
+	    if (style & (BBOX | CLIPMASK)) break;
+	    p = (double (*)[2])malloc((count_points(elem) + 2) * sizeof(*p));
+	    n = add_points(elem, m, p, 0);
+	    write_points(out, p, n, layer, style, FALSE);
+	    free(p);
+	    break;
+
+	case ARC:
+	    arcp = TOARC(&elem);
+	    if (arcp->style & (BBOX | CLIPMASK)) break;
+	    if (abs(arcp->radius) != arcp->yaxis) {
+		p = (double (*)[2])malloc((count_points(elem) + 2) * sizeof(*p));
+		n = add_points(elem, m, p, 0);
+		write_points(out, p, n, layer, arcp->style, FALSE);
+		free(p);
+		break;
+	    }
+	    xs_point(m, arcp->position.x, arcp->position.y, &x, &y);
+	    radius = abs(arcp->radius) * sqrt(fabs(m->a * m->e - m->b * m->d));
+	    sweep = arcp->angle2 - arcp->angle1;
+	    angle = ((m->a * m->e - m->b * m->d < 0) ? arcp->angle2 : arcp->angle1)
+			* RADFAC;
+	    x1 = m->a * cos(angle) + m->b * sin(angle);
+	    y1 = m->d * cos(angle) + m->e * sin(angle);
+	    angle = floor(atan2(y1, x1) * INVRFAC * 1000 + 0.5) / 1000;
+	    if (angle < 0) angle += 360;
+	    if (sweep >= 360) {
+		angle = 0;
+		sweep = 360;
+	    }
+	    fprintf(out->fp, "A %d %.10g %.10g %.10g %.10g %.10g ", layer, x, y,
+			from_xc(radius), angle, sweep);
+	    write_style(out->fp, layer, arcp->style | ((sweep < 360) ? UNCLOSED : 0),
+			FALSE, FALSE);
+	    break;
+
+	case PATH:
+	    path = TOPATH(&elem);
+	    if (path->style & (BBOX | CLIPMASK)) break;
+	    for (n = 0, i = 0; i < path->parts; i++)
+		n += count_points(*(path->plist + i));
+	    p = (double (*)[2])malloc((n + 3) * sizeof(*p));
+	    if ((n = find_bezier(path, m, p)) > 0)
+		write_points(out, p, n, layer, path->style, TRUE);
+	    else {
+		for (n = 0, i = 0; i < path->parts; i++)
+		    n = add_points(*(path->plist + i), m, p, n);
+		write_points(out, p, n, layer, path->style, FALSE);
+	    }
+	    free(p);
+	    break;
+
+	case LABEL:
+	    lab = TOLABEL(&elem);
+	    if (lab->pin != NORMAL) break;
+	    text = plain_text(lab->string, parent, FALSE);
+	    write_text(out, m, lab, text, color_layer(color, TEXT_LAYER));
+	    free(text);
+	    break;
+
+	case GRAPHIC:
+	    write_image(out, m, TOGRAPHIC(&elem));
+	    break;
+
+	case OBJINST:
+	    inst = TOOBJINST(&elem);
+	    place = place_object(m, inst->position, inst->scale, inst->rotation);
+	    psubstitute(inst);
+	    for (gen = inst->thisobject->plist; gen < inst->thisobject->plist +
+			inst->thisobject->parts; gen++)
+		write_element(out, *gen, &place, color, inst);
+	    break;
+    }
+}
+
+/*----------------------------------------------------------------------*/
+/* Compare a drawing with the original					*/
+/*----------------------------------------------------------------------*/
+
+static Boolean same_text(char *a, char *b)
+{
+    Boolean result = (a != NULL && b != NULL) ? (!strcmp(a, b) ? TRUE : FALSE) :
+		((a == b) ? TRUE : FALSE);
+
+    if (a != NULL) free(a);
+    if (b != NULL) free(b);
+    return result;
+}
+
+static Boolean is_result_key(char *key)
+{
+    return (!strncmp(key, "xschem_result", 13) || !strcmp(key, KEY_FILE)) ?
+		TRUE : FALSE;
+}
+
+static Boolean same_instance(objinstptr a, objinstptr b)
+{
+    oparamptr ops;
+
+    if (a->rotation != b->rotation || fabs(a->scale - b->scale) > 0.001) return FALSE;
+    if ((a->style ^ b->style) & INST_NONETLIST) return FALSE;
+
+    /* More than one name may lead to the same file */
+
+    if (!same_text(object_param(a->thisobject, KEY_FILE),
+		object_param(b->thisobject, KEY_FILE)) &&
+		!same_text(object_param(a->thisobject, KEY_SYMBOL),
+		object_param(b->thisobject, KEY_SYMBOL))) return FALSE;
+    if (match_param(a->thisobject, KEY_SYMBOL) == NULL &&
+		strcmp(bare_name(a->thisobject), bare_name(b->thisobject))) return FALSE;
+    for (ops = a->thisobject->params; ops != NULL; ops = ops->next) {
+	if (is_result_key(ops->key) || !strcmp(ops->key, KEY_SYMBOL)) continue;
+	if (!same_text(original_text(a, ops->key), original_text(b, ops->key)))
+	    return FALSE;
+    }
+    return TRUE;
+}
+
+static Boolean same_element(genericptr a, genericptr b)
+{
+    int i;
+
+#define SAME(type, field) (type(&a)->field == type(&b)->field)
+#define NEAR(type, field) (fabs(type(&a)->field - type(&b)->field) < 0.002)
+
+    if (ELEMENTTYPE(a) != ELEMENTTYPE(b)) return FALSE;
+    if (ELEMENTTYPE(a) != OBJINST && color_layer(a->color, -1) !=
+		color_layer(b->color, -1)) return FALSE;
+
+    switch (ELEMENTTYPE(a)) {
+	case POLYGON:
+	    if (!SAME(TOPOLY, number) || !SAME(TOPOLY, style) ||
+			!NEAR(TOPOLY, width)) return FALSE;
+	    for (i = 0; i < TOPOLY(&a)->number; i++)
+		if (!same_point(TOPOLY(&a)->points + i, TOPOLY(&b)->points + i))
+		    return FALSE;
+	    return TRUE;
+	case ARC:
+	    return (SAME(TOARC, position.x) && SAME(TOARC, position.y) &&
+			SAME(TOARC, style) && NEAR(TOARC, width) &&
+			SAME(TOARC, radius) && SAME(TOARC, yaxis) &&
+			NEAR(TOARC, angle1) && NEAR(TOARC, angle2)) ? TRUE : FALSE;
+	case SPLINE:
+	    for (i = 0; i < 4; i++)
+		if (!same_point(TOSPLINE(&a)->ctrl + i, TOSPLINE(&b)->ctrl + i))
+		    return FALSE;
+	    return TRUE;
+	case PATH:
+	    if (!SAME(TOPATH, parts) || !SAME(TOPATH, style) ||
+			!NEAR(TOPATH, width)) return FALSE;
+	    for (i = 0; i < TOPATH(&a)->parts; i++) {
+		genericptr pa = *(TOPATH(&a)->plist + i), pb = *(TOPATH(&b)->plist + i);
+
+		/* The path has the style of all of its parts */
+		if (ELEMENTTYPE(pa) != ELEMENTTYPE(pb)) return FALSE;
+		if (ELEMENTTYPE(pa) == POLYGON) {
+		    int j;
+		    if (TOPOLY(&pa)->number != TOPOLY(&pb)->number) return FALSE;
+		    for (j = 0; j < TOPOLY(&pa)->number; j++)
+			if (!same_point(TOPOLY(&pa)->points + j, TOPOLY(&pb)->points + j))
+			    return FALSE;
+		}
+		else if (!same_element(pa, pb)) return FALSE;
+	    }
+	    return TRUE;
+	case LABEL:
+	    if (!SAME(TOLABEL, position.x) || !SAME(TOLABEL, position.y) ||
+			!SAME(TOLABEL, pin) || !SAME(TOLABEL, anchor) ||
+			!NEAR(TOLABEL, scale) || !SAME(TOLABEL, rotation)) return FALSE;
+	    return same_text(plain_text(TOLABEL(&a)->string, NULL, TRUE),
+			plain_text(TOLABEL(&b)->string, NULL, TRUE));
+	case GRAPHIC:
+	    return (SAME(TOGRAPHIC, position.x) && SAME(TOGRAPHIC, position.y) &&
+			NEAR(TOGRAPHIC, scale) && SAME(TOGRAPHIC, rotation)) ?
+			TRUE : FALSE;
+	case OBJINST:
+	    if (!SAME(TOOBJINST, position.x) || !SAME(TOOBJINST, position.y))
+		return FALSE;
+	    return same_instance(TOOBJINST(&a), TOOBJINST(&b));
+    }
+    return TRUE;
+}
+
+/* Making a netlist adds temporary labels for nets without a name.  They */
+/* are not drawn or saved, and are known by not having a font.		*/
+
+static Boolean is_temporary(genericptr elem)
+{
+    return (IS_LABEL(elem) && TOLABEL(&elem)->pin != NORMAL &&
+		TOLABEL(&elem)->string != NULL &&
+		TOLABEL(&elem)->string->type == TEXT_STRING) ? TRUE : FALSE;
+}
+
+static Boolean same_object(objectptr a, objectptr b)
+{
+    oparamptr ops, other;
+    int i, j;
+
+    for (ops = a->params; ops != NULL; ops = ops->next) {
+	if (is_result_key(ops->key) || !strcmp(ops->key, KEY_SYMBOL)) continue;
+	other = match_param(b, ops->key);
+	if (other == NULL || other->type != ops->type) return FALSE;
+	if (ops->type == XC_STRING) {
+	    if (!same_text(plain_text(ops->parameter.string, NULL, TRUE),
+			plain_text(other->parameter.string, NULL, TRUE))) return FALSE;
+	}
+	else if (ops->type == XC_EXPR && strcmp(ops->parameter.expr,
+			other->parameter.expr)) return FALSE;
+    }
+    for (i = j = 0; ; i++, j++) {
+	while (i < a->parts && is_temporary(*(a->plist + i))) i++;
+	while (j < b->parts && is_temporary(*(b->plist + j))) j++;
+	if (i >= a->parts || j >= b->parts) break;
+	if (!same_element(*(a->plist + i), *(b->plist + j))) return FALSE;
+    }
+    return (i >= a->parts && j >= b->parts) ? TRUE : FALSE;
+}
+
+/* Does the schematic of this symbol still have the same contents? */
+
+static Boolean same_schematic(xssymbol *sym, objectptr page)
+{
+    xsfile *file;
+    objectptr original;
+    Boolean result = FALSE;
+
+    if (sym->schematic == NULL || (file = read_file(sym->schematic)) == NULL)
+	return FALSE;
+    original = (objectptr)malloc(sizeof(object));
+    initmem(original);
+    if (draw_schematic(original, file, sym->schematic, sym))
+	result = same_object(original, page);
+    reset(original, DESTROY);
+    free(original);
+    free_file(file);
+    return result;
+}
+
+/*----------------------------------------------------------------------*/
+/* Symbols								*/
+/*----------------------------------------------------------------------*/
+
+/* Is there anything in an object that is of use to a netlist? */
+
+static Boolean is_component(objectptr obj)
+{
+    genericptr *gen;
+    char *text;
+    int order;
+    Boolean result;
+
+    if (match_param(obj, KEY_SYMBOL) != NULL) return TRUE;
+    if (obj->schemtype == NONETWORK || obj->schemtype == GLYPH) return FALSE;
+    if (obj->symschem != NULL) return TRUE;
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen)) continue;
+	if (TOLABEL(gen)->pin == GLOBAL) return TRUE;
+	if (TOLABEL(gen)->pin == LOCAL && obj->schemtype != TRIVIAL) return TRUE;
+	if (TOLABEL(gen)->pin == INFO) {
+	    text = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+	    result = (spice_text(TOLABEL(gen), text, &order) != NULL) ? TRUE : FALSE;
+	    free(text);
+	    if (result) return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* Replace any characters that would be a problem in the name of a file */
+
+static void file_name(char *out, char *name)
+{
+    int i;
+
+    for (i = 0; name[i] != '\0' && i < 70; i++)
+	out[i] = (isalnum(name[i]) || strchr("_-.+", name[i])) ? name[i] : '_';
+    out[i] = '\0';
+}
+
+/* Open a file in the directory of the schematic.  If there is one	*/
+/* already, then it is kept with "~" added to its name.			*/
+
+static FILE *open_file(outfile *out, char *name, char *extension)
+{
+    char *path = (char *)malloc(strlen(out->dir) + strlen(name) +
+		strlen(extension) + 3);
+    char *backup;
+    FILE *fp;
+
+    sprintf(path, "%s/%s%s", out->dir, name, extension);
+    backup = (char *)malloc(strlen(path) + 2);
+    sprintf(backup, "%s~", path);
+    rename(path, backup);
+    fp = fopen(path, "w");
+    if (fp == NULL) {
+	Fprintf(stderr, "Error:  Cannot write file %s\n", path);
+	rename(backup, path);
+    }
+    free(backup);
+    free(path);
+    return fp;
+}
+
+/* A name with parentheses or another character for a bus.  Names that	*/
+/* start with "#" are only for nets without a name, and any other use of */
+/* them makes xschem crash.						*/
+
+static void bus_name(char *name)
+{
+    char close;
+
+    if (*name == '#') *name = '_';
+    if (areawin->buschar == '[' || areawin->buschar == '\0') return;
+    close = (areawin->buschar == '(') ? ')' : (areawin->buschar == '{') ? '}' :
+		(areawin->buschar == '<') ? '>' : areawin->buschar;
+    if (strchr(name, areawin->buschar) == NULL) return;
+    for (; *name != '\0'; name++) {
+	if (*name == areawin->buschar) *name = '[';
+	else if (*name == close) *name = ']';
+    }
+}
+
+/* Convert the text of a label in a symbol, with parameters as "@{name}", */
+/* into a "format" attribute or into text that is shown on the symbol.	*/
+/* This is the opposite of add_format().  The device name is given by	*/
+/* two parameters, or by the letter and "%i".  Names of the parameters	*/
+/* are added to "keys".							*/
+
+static void convert_format(textbuf *buf, char *text, Boolean is_format,
+	char ***keys, int *nkeys)
+{
+    char *end, *key;
+    int start = buf->len;
+
+    /* A word that ends here needs a separator before some characters */
+
+#define END_WORD(next) \
+	if (next != '\0' && !isspace(next) && next != '@') put_text(buf, "\\", 1)
+
+    while (*text != '\0') {
+	if (!strncmp(text, "@{", 2) && (end = strchr(text, '}')) != NULL) {
+	    key = strdup(text + 2);
+	    key[end - text - 2] = '\0';
+	    text = end + 1;
+	    if (!strcmp(key, "class"));
+	    else if (!strcmp(key, "index") || !strcmp(key, "idx")) {
+		while (buf->len > start && isalnum(buf->text[buf->len - 1]))
+		    buf->len--;
+		put_text(buf, "@name", 5);
+		END_WORD(*text);
+	    }
+	    else {
+		add_name(keys, nkeys, key);
+		put_text(buf, "@", 1);
+		put_text(buf, key, -1);
+		END_WORD(*text);
+	    }
+	    free(key);
+	}
+	else if (*text == '%' && is_format) {
+	    text++;
+	    switch (*text) {
+		case 'p': case 'v':
+		    text += 2;
+		    if (*(text - 2) == 'v') put_text(buf, "@", 1);
+		    else put_text(buf, "@@", 2);
+		    text--;
+		    if (*text == '"') {
+			end = strchr(++text, '"');
+			if (end == NULL) end = text + strlen(text);
+		    }
+		    else
+			for (end = text; *end != '\0' && !isspace(*end); end++);
+		    put_text(buf, text, end - text);
+		    text = (*end == '"') ? end + 1 : end;
+		    END_WORD(*text);
+		    break;
+		case 'i':
+		    while (buf->len > start && isalnum(buf->text[buf->len - 1]))
+			buf->len--;
+		    put_text(buf, "@name", 5);
+		    text++;
+		    END_WORD(*text);
+		    break;
+		case 'n': case 'N':
+		    put_text(buf, "@symname", 8);
+		    text++;
+		    END_WORD(*text);
+		    break;
+		case 'r':
+		    put_text(buf, "\n", 1);
+		    text++;
+		    break;
+		case 't':
+		    put_text(buf, "\t", 1);
+		    text++;
+		    break;
+		case '\0':
+		    break;
+		default:
+		    put_text(buf, text++, 1);
+		    break;
+	    }
+	}
+	else {
+	    if (*text == '@' || *text == '\\' || (is_format && *text == '"'))
+		put_text(buf, "\\", 1);
+	    put_text(buf, text++, 1);
+	}
+    }
+}
+
+/* The first letters of a device name, from the netlist format */
+
+static void device_prefix(objectptr obj, char *prefix)
+{
+    genericptr *gen;
+    char *text, *start;
+    int i, order;
+
+    strcpy(prefix, "X");
+    text = object_param(obj, KEY_CLASS);
+    if (text != NULL && *text != '\0') {
+	snprintf(prefix, 10, "%s", text);
+	free(text);
+	return;
+    }
+    if (text != NULL) free(text);
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen) || TOLABEL(gen)->pin != INFO) continue;
+	text = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+	start = spice_text(TOLABEL(gen), text, &order);
+	if (start != NULL && isalpha(*start)) {
+	    for (i = 0; i < 9 && isalpha(start[i]); i++) prefix[i] = start[i];
+	    prefix[i] = '\0';
+	}
+	free(text);
+    }
+}
+
+/* Is this parameter in the line that defines the subcircuit? */
+
+static Boolean is_subckt_param(objectptr page, char *key)
+{
+    genericptr *gen;
+    char *text, *start;
+    int order, len = strlen(key);
+    Boolean result = FALSE;
+
+    for (gen = page->plist; gen < page->plist + page->parts && !result; gen++) {
+	if (!IS_LABEL(*gen) || TOLABEL(gen)->pin != INFO) continue;
+	text = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+	start = spice_text(TOLABEL(gen), text, &order);
+	if (start != NULL && !strncasecmp(start, ".subckt", 7))
+	    while ((start = strstr(start + 1, key)) != NULL)
+		if (isspace(*(start - 1)) && start[len] == '=') {
+		    result = TRUE;
+		    break;
+		}
+	free(text);
+    }
+    return result;
+}
+
+/* Write a symbol for an object.  "inst" is one instance of it, which	*/
+/* has the numeric parameters.						*/
+
+static Boolean write_symbol(outfile *out, symref *ref, objinstptr inst)
+{
+    outfile symout;
+    objectptr obj = ref->obj;
+    genericptr *gen;
+    labelptr lab;
+    textbuf format, hidden, shown;
+    affine m = {ref->scale, 0, 0, 0, ref->scale, 0};
+    char *text, *start, *type, **keys = NULL, prefix[10];
+    char *template = NULL, *global = NULL, *model = NULL, *extra;
+    double x, y;
+    int i, order, pass, nkeys = 0, npins = 0, best, last;
+
+    symout = *out;
+    if ((symout.fp = open_file(out, ref->name, ".sym")) == NULL) return FALSE;
+    memset(&format, 0, sizeof(textbuf));
+    memset(&hidden, 0, sizeof(textbuf));
+
+    /* Join the netlist formats, in order */
+
+    for (last = 0; ; last = best) {
+	best = 0x7fffffff;
+	for (pass = 0; pass < 2; pass++)
+	    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+		if (!IS_LABEL(*gen) || TOLABEL(gen)->pin != INFO) continue;
+		text = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+		start = spice_text(TOLABEL(gen), text, &order);
+		if (start != NULL && order == 0 && last == 0 && pass == 0) {
+		    if (model == NULL) model = header_text(start);
+		}
+		else if (start != NULL && order > 0) {
+		    if (pass == 0) {
+			if (order > last && order < best) best = order;
+		    }
+		    else if (order == best) {
+			if (format.len > 0) put_text(&format, "\n", 1);
+			convert_format(&format, start, TRUE, &keys, &nkeys);
+		    }
+		}
+		free(text);
+	    }
+	if (best == 0x7fffffff) break;
+    }
+
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen)) continue;
+	lab = TOLABEL(gen);
+	if (lab->pin == GLOBAL && global == NULL)
+	    global = plain_text(lab->string, inst, FALSE);
+	else if (lab->pin == LOCAL)
+	    npins++;
+	else if (lab->pin == NORMAL) {
+	    memset(&shown, 0, sizeof(textbuf));
+	    text = plain_text(lab->string, NULL, TRUE);
+	    convert_format(&shown, text, FALSE, &keys, &nkeys);
+	    free(text);
+	    if (shown.text != NULL) free(shown.text);
+	}
+    }
+
+    /* A symbol for power or ground only names the net */
+
+    device_prefix(obj, prefix);
+    if (global != NULL && npins == 0 && format.len == 0) {
+	bus_name(global);
+	type = "label";
+	if (format.text != NULL) free(format.text);
+	memset(&format, 0, sizeof(textbuf));
+	put_text(&format, "*.alias @lab", -1);
+	add_attrib(&template, "name", "l1");
+	add_attrib(&template, "lab", global);
+	npins = -1;
+    }
+    else {
+	type = (obj->symschem != NULL) ? "subcircuit" : "primitive";
+	if (format.len == 0) put_text(&format, "@name @pinlist @symname", -1);
+	strcat(prefix, "1");
+	add_attrib(&template, "name", prefix);
+	for (i = 0; i < nkeys; i++) {
+	    oparamptr ops = match_param(obj, keys[i]);
+	    if (ops == NULL) continue;
+	    text = param_text(inst, ops);
+	    add_attrib(&template, keys[i], text);
+	    free(text);
+
+	    /* The definition of a subcircuit has only those parameters	*/
+	    /* that are in the text of its schematic.			*/
+
+	    if (obj->symschem == NULL || !is_subckt_param(obj->symschem, keys[i])) {
+		if (hidden.len > 0) put_text(&hidden, " ", 1);
+		put_text(&hidden, keys[i], -1);
+	    }
+	}
+    }
+
+    extra = NULL;
+    add_attrib(&extra, "type", type);
+    if (npins < 0) add_attrib(&extra, "global", "true");
+    text = take_text(&format);
+    add_attrib(&extra, "format", text);
+    free(text);
+    add_attrib(&extra, "template", template);
+    free(template);
+    if (hidden.len > 0 && obj->symschem != NULL)
+	add_attrib(&extra, "extra", hidden.text);
+    if (hidden.text != NULL) free(hidden.text);
+    if (model != NULL) {
+	add_attrib(&extra, "device_model", model);
+	free(model);
+    }
+
+    fprintf(symout.fp, "v {xschem version=3.4.6 file_version=1.2}\nG {}\nK ");
+    write_braces(symout.fp, extra);
+    free(extra);
+    fprintf(symout.fp, "\nV {}\nS {}\nE {}\n");
+
+    /* Pins, and then everything else */
+
+    psubstitute(inst);
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen)) continue;
+	lab = TOLABEL(gen);
+	if (lab->pin != ((npins < 0) ? GLOBAL : LOCAL)) continue;
+	xs_point(&m, lab->position.x, lab->position.y, &x, &y);
+	text = plain_text(lab->string, inst, FALSE);
+	bus_name(text);
+	extra = NULL;
+	add_attrib(&extra, "name", (npins < 0) ? "p" : text);
+	add_attrib(&extra, "dir", "inout");
+	fprintf(symout.fp, "B %d %.10g %.10g %.10g %.10g ", PIN_LAYER,
+		x - 2.5, y - 2.5, x + 2.5, y + 2.5);
+	write_braces(symout.fp, extra);
+	fputc('\n', symout.fp);
+	free(extra);
+	free(text);
+    }
+
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (IS_LABEL(*gen)) {
+	    lab = TOLABEL(gen);
+	    if (lab->pin != NORMAL) continue;
+	    memset(&shown, 0, sizeof(textbuf));
+	    text = plain_text(lab->string, NULL, TRUE);
+	    convert_format(&shown, text, FALSE, &keys, &nkeys);
+	    free(text);
+	    text = take_text(&shown);
+	    write_text(&symout, &m, lab, text, color_layer(lab->color, TEXT_LAYER));
+	    free(text);
+	}
+	else
+	    write_element(&symout, *gen, &m, DEFAULTCOLOR, inst);
+    }
+    fclose(symout.fp);
+    out->nrotated = symout.nrotated;
+    out->nimages = symout.nimages;
+    out->nsymbols++;
+
+    while (nkeys > 0) free(keys[--nkeys]);
+    if (keys != NULL) free(keys);
+    if (global != NULL) free(global);
+    return TRUE;
+}
+
+/* Copy the file of a symbol */
+
+static Boolean copy_symbol(outfile *out, symref *ref, char *filename)
+{
+    FILE *fpin, *fpout;
+    char *text;
+    long size;
+
+    if ((fpin = fopen(filename, "r")) == NULL) return FALSE;
+    fseek(fpin, 0L, SEEK_END);
+    size = ftell(fpin);
+    rewind(fpin);
+    text = (char *)malloc(size + 1);
+    size = fread(text, 1, size, fpin);
+    fclose(fpin);
+    fpout = open_file(out, ref->name, ".sym");
+    if (fpout != NULL) {
+	fwrite(text, 1, size, fpout);
+	fclose(fpout);
+	out->nsymbols++;
+    }
+    free(text);
+    return (fpout == NULL) ? FALSE : TRUE;
+}
+
+/* Name to use for a symbol in the same directory as the schematic */
+
+static void local_name(outfile *out, symref *ref)
+{
+    char *found, *name = (char *)malloc(strlen(ref->name) + 7);
+    char *path = (char *)malloc(strlen(out->dir) + strlen(ref->name) + 6);
+
+    sprintf(name, "%s.sym", ref->name);
+    sprintf(path, "%s/%s", out->dir, name);
+    found = call_tcl("xcircuit::xschem::find", name, out->dir);
+    if (found != NULL && strcmp(found, path)) sprintf(name, "./%s.sym", ref->name);
+    if (found != NULL) free(found);
+    free(path);
+    ref->ref = name;
+    ref->copied = TRUE;
+}
+
+/* Does an xschem symbol have the same pins in the same places? */
+
+static Boolean same_pins(xssymbol *sym, objectptr obj)
+{
+    genericptr *gen;
+    char *name;
+    int i, npins = 0;
+
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen) || TOLABEL(gen)->pin != LOCAL) continue;
+	npins++;
+	name = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+	for (i = 0; i < sym->npins; i++)
+	    if (!strcmp(name, sym->pin[i].name) &&
+			to_xc(sym->pin[i].x) == TOLABEL(gen)->position.x &&
+			to_xc(-sym->pin[i].y) == TOLABEL(gen)->position.y) break;
+	free(name);
+	if (i == sym->npins) return FALSE;
+    }
+    return (npins == sym->npins && npins > 0) ? TRUE : FALSE;
+}
+
+/* Is a parameter part of the text in an object? */
+
+static Boolean in_text(objectptr obj, char *key)
+{
+    genericptr *gen;
+    stringpart *part;
+
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	if (!IS_LABEL(*gen)) continue;
+	for (part = TOLABEL(gen)->string; part != NULL; part = part->nextpart)
+	    if (part->type == PARAM_START && !strcmp(part->data.string, key))
+		return TRUE;
+    }
+    return FALSE;
+}
+
+/* A symbol may look different for each value of its numeric parameters */
+
+static char *numeric_params(objinstptr inst)
+{
+    oparamptr ops, def;
+    char *text = NULL, value[30];
+
+    for (def = inst->thisobject->params; def != NULL; def = def->next) {
+	if (def->type != XC_INT && def->type != XC_FLOAT) continue;
+	if (in_text(inst->thisobject, def->key)) continue;
+	ops = find_param(inst, def->key);
+	if (ops->type != XC_INT && ops->type != XC_FLOAT) continue;
+	sprintf(value, "%g", (ops->type == XC_INT) ? (double)ops->parameter.ivalue :
+		(double)ops->parameter.fvalue);
+	add_attrib(&text, def->key, value);
+    }
+    return (text == NULL) ? strdup("") : text;
+}
+
+static Boolean has_edits(outfile *out, objectptr page)
+{
+    genericptr *gen;
+    symref *ref;
+
+    for (gen = page->plist; gen < page->plist + page->parts; gen++)
+	if (IS_OBJINST(*gen) && is_component(TOOBJINST(gen)->thisobject)) {
+	    ref = find_ref(out, TOOBJINST(gen));
+	    if (ref != NULL && ref->copied) return TRUE;
+	}
+    return FALSE;
+}
+
+/* Find the xschem symbol to use for an instance, and write it if there	*/
+/* isn't one already.							*/
+
+static symref *find_ref(outfile *out, objinstptr inst)
+{
+    objectptr obj = inst->thisobject;
+    symref *ref, *other;
+    xssymbol *sym;
+    char *variant = numeric_params(inst), *name, *found, *text, *format = NULL;
+    attrib *attr = NULL;
+    double scale = fabs(inst->scale);
+    int i;
+
+    if (match_param(obj, KEY_SYMBOL) != NULL) {
+	text = original_text(inst, KEY_EXTRA);
+	if (text != NULL) {
+	    attr = parse_attribs(text);
+	    free(text);
+	}
+	text = get_attrib(attr, "format");
+	if (text != NULL) format = strdup(text);
+	scale = 1.0;
+    }
+    for (ref = out->refs; ref != NULL; ref = ref->next)
+	if (ref->obj == obj && fabs(ref->scale - scale) < 0.001 &&
+		!strcmp(ref->variant, variant)) {
+	    free(variant);
+	    free_attribs(attr);
+	    if (format != NULL) free(format);
+	    return ref;
+	}
+
+    ref = (symref *)xs_calloc(1, sizeof(symref));
+    ref->obj = obj;
+    ref->scale = scale;
+    ref->variant = variant;
+    ref->format = format;
+    ref->next = out->refs;
+    out->refs = ref;
+
+    /* A symbol from xschem that has not been changed */
+
+    name = object_param(obj, KEY_SYMBOL);
+    if (name != NULL) {
+	found = call_tcl("xcircuit::xschem::find", name, out->dir);
+	if (found != NULL) {
+	    sym = get_symbol(name, out->dir, attr, NULL);
+	    if (sym->obj != NULL && same_object(obj, sym->obj)) {
+		ref->sym = sym;
+		ref->ref = strdup(name);
+		strcpy(ref->name, sym->name);
+		if (obj->symschem != NULL &&
+			(!same_schematic(sym, obj->symschem) ||
+			has_edits(out, obj->symschem))) {
+		    ref->write_sch = TRUE;
+		    text = ref->ref;
+		    if (copy_symbol(out, ref, found)) {
+			local_name(out, ref);
+			free(text);
+		    }
+		}
+	    }
+	    free(found);
+	}
+	if (ref->sym == NULL) {
+	    found = object_param(obj, KEY_FILE);
+	    if (found != NULL && (text = call_tcl("xcircuit::xschem::find", found,
+			NULL)) != NULL) {
+		sym = get_symbol(found, out->dir, attr, NULL);
+		if (sym->obj != NULL && same_object(obj, sym->obj)) {
+		    ref->sym = sym;
+		    strcpy(ref->name, sym->name);
+		    if (obj->symschem != NULL) ref->write_sch = TRUE;
+		    if (copy_symbol(out, ref, found)) local_name(out, ref);
+		}
+		free(text);
+	    }
+	    if (found != NULL) free(found);
+	}
+	free(name);
+    }
+    free_attribs(attr);
+    if (ref->sym != NULL) return ref;
+
+    /* A symbol from xschem that can take its place */
+
+    file_name(ref->name, bare_name(obj));
+    if (obj->symschem == NULL && scale == 1.0 && match_param(obj, KEY_SYMBOL) == NULL) {
+	found = call_tcl("xcircuit::xschem::finddevice", obj->name, out->dir);
+	if (found != NULL) {
+	    sym = get_symbol(found, out->dir, NULL, NULL);
+	    if (sym->class == SYM_DEVICE && sym->format != NULL &&
+			same_pins(sym, obj)) {
+		ref->sym = sym;
+		ref->ref = found;
+		return ref;
+	    }
+	    free(found);
+	}
+    }
+
+    /* Write a new one, with a different name from the others */
+
+    text = strdup(ref->name);
+    for (i = 2; ; i++) {
+	for (other = out->refs; other != NULL; other = other->next)
+	    if (other != ref && !strcasecmp(other->name, ref->name)) break;
+	if (other == NULL) break;
+	snprintf(ref->name, 80, "%s_%d", text, i);
+    }
+    free(text);
+    ref->write_sch = (obj->symschem != NULL) ? TRUE : FALSE;
+    write_symbol(out, ref, inst);
+    local_name(out, ref);
+    return ref;
+}
+
+/*----------------------------------------------------------------------*/
+/* Schematics								*/
+/*----------------------------------------------------------------------*/
+
+/* Put back the letter of each device in a bundle of devices.  This is	*/
+/* the opposite of name_index().					*/
+
+static char *device_name(char *letter, char *index)
+{
+    textbuf buf;
+    int depth = 0;
+
+    memset(&buf, 0, sizeof(textbuf));
+    put_text(&buf, letter, -1);
+    for (; *index != '\0'; index++) {
+	put_text(&buf, index, 1);
+	if (*index == '[') depth++;
+	else if (*index == ']') depth--;
+	else if (*index == ',' && depth == 0) put_text(&buf, letter, -1);
+    }
+    return take_text(&buf);
+}
+
+/* Get the name of a device, or NULL if it doesn't have a number yet */
+
+static char *instance_name(objinstptr inst)
+{
+    char prefix[10], *key = "index", *index, *name, *class;
+    oparamptr ops;
+
+    if (match_param(inst->thisobject, key) == NULL) key = "idx";
+    if (match_param(inst->thisobject, key) == NULL) return NULL;
+    ops = find_param(inst, key);
+    index = param_text(inst, ops);
+    if (!strcmp(index, "?")) {
+	free(index);
+	return NULL;
+    }
+    if (match_param(inst->thisobject, KEY_CLASS) != NULL)
+	class = param_text(inst, find_param(inst, KEY_CLASS));
+    else {
+	device_prefix(inst->thisobject, prefix);
+	class = strdup(prefix);
+    }
+    name = device_name(class, index);
+    free(class);
+    free(index);
+    return name;
+}
+
+/* Make a name that is not in use */
+
+static char *new_name(outfile *out, objinstptr inst)
+{
+    char prefix[10], *name = (char *)malloc(24);
+    int i, j;
+
+    device_prefix(inst->thisobject, prefix);
+    for (i = 1; ; i++) {
+	sprintf(name, "%s%d", prefix, i);
+	for (j = 0; j < out->number; j++)
+	    if (!strcasecmp(out->names[j], name)) break;
+	if (j == out->number) break;
+    }
+    add_name(&out->names, &out->number, name);
+    return name;
+}
+
+static void write_instance(outfile *out, char *ref, double x, double y, int rot,
+	int flip, char *attr)
+{
+    fprintf(out->fp, "C ");
+    write_braces(out->fp, ref);
+    fprintf(out->fp, " %.10g %.10g %d %d ", x, y, rot, flip);
+    write_braces(out->fp, attr);
+    fputc('\n', out->fp);
+}
+
+/* Write the name of a net above or below a wire.  Without any rotation,	*/
+/* the text of the symbol "lab_wire" is above the wire and to the left.	*/
+
+static void write_wire_name(outfile *out, labelptr lab, affine *m, double x, double y,
+	char *name, Boolean global)
+{
+    affine place = place_object(m, lab->position, 1.0, lab->rotation);
+    char *attr = NULL, number[20];
+    double along, up, dx, dy;
+    int i, j, tx, ty, tmp;
+
+    /* Direction to the center of the text, where "dy" goes down */
+
+    along = (lab->anchor & RIGHT) ? -1 : 1;
+    up = (lab->anchor & TOP) ? -1 : 1;
+    dx = place.a * along + place.b * up;
+    dy = -(place.d * along + place.e * up);
+
+    for (i = (fabs(place.d) > fabs(place.a)) ? 1 : 0; i < 8; i += 2) {
+	tx = (i & 4) ? 1 : -1;
+	ty = -1;
+	for (j = 0; j < (i & 3); j++) {
+	    tmp = tx;
+	    tx = -ty;
+	    ty = tmp;
+	}
+	if ((tx < 0) == (dx < 0) && (ty < 0) == (dy < 0)) break;
+    }
+    sprintf(number, "l%d", ++out->labels);
+    add_attrib(&attr, "name", number);
+    add_attrib(&attr, "sig_type", "std_logic");
+    add_attrib(&attr, "lab", name);
+    if (global) add_attrib(&attr, "global", "true");
+    write_instance(out, "devices/lab_wire.sym", x, y, i & 3, i >> 2, attr);
+    free(attr);
+}
+
+/* Write a symbol that names a net.  The text goes to the side given by	*/
+/* "dx" and "dy", where "dy" goes down.					*/
+
+static void write_net_name(outfile *out, char *ref, int text_side, double x, double y,
+	double dx, double dy, char *name, Boolean global)
+{
+    char *attr = NULL, number[20];
+    int rot, flip = 0;
+
+    /* The text of the symbol is to the left (-1) or right (1) */
+
+    if (fabs(dx) >= fabs(dy)) {
+	rot = 0;
+	flip = ((dx < 0) == (text_side < 0)) ? 0 : 1;
+    }
+    else
+	rot = ((dy < 0) == (text_side < 0)) ? 1 : 3;
+
+    sprintf(number, "%s%d", (text_side == -1) ? "l" : "p", ++out->labels);
+    add_attrib(&attr, "name", number);
+    if (!strcmp(ref, "devices/lab_pin.sym"))
+	add_attrib(&attr, "sig_type", "std_logic");
+    add_attrib(&attr, "lab", name);
+    if (global) add_attrib(&attr, "global", "true");
+    write_instance(out, ref, x, y, rot, flip, attr);
+    free(attr);
+}
+
+static void write_port(outfile *out, char dir, double x, double y, double dx,
+	double dy, char *name)
+{
+    if (dir == 'i')
+	write_net_name(out, "devices/ipin.sym", -1, x, y, dx, dy, name, FALSE);
+    else
+	write_net_name(out, (dir == 'o') ? "devices/opin.sym" : "devices/iopin.sym",
+		1, x, y, dx, dy, name, FALSE);
+}
+
+static void write_wire(outfile *out, double x1, double y1, double x2, double y2,
+	Boolean is_bus)
+{
+    if (x1 == x2 && y1 == y2) return;
+    fprintf(out->fp, "N %.10g %.10g %.10g %.10g {%s}\n", x1, y1, x2, y2,
+		is_bus ? "bus=true" : "");
+}
+
+/* In xcircuit, a dot connects two wires that cross.  In xschem, one of	*/
+/* the wires has to end there, so divide the wire at each dot.		*/
+
+static void write_split_wire(outfile *out, double x1, double y1, double x2,
+	double y2, Boolean is_bus, double (*dots)[2], int ndots)
+{
+    double length = hypot(x2 - x1, y2 - y1), dist, nearest = length;
+    int i, next = -1;
+
+    for (i = 0; i < ndots; i++) {
+	dist = hypot(dots[i][0] - x1, dots[i][1] - y1);
+	if (dist < 0.01 || dist >= nearest - 0.01) continue;
+	if (dist + hypot(dots[i][0] - x2, dots[i][1] - y2) - length > 0.01) continue;
+	nearest = dist;
+	next = i;
+    }
+    if (next < 0)
+	write_wire(out, x1, y1, x2, y2, is_bus);
+    else {
+	write_wire(out, x1, y1, dots[next][0], dots[next][1], is_bus);
+	write_split_wire(out, dots[next][0], dots[next][1], x2, y2, is_bus,
+			dots, ndots);
+    }
+}
+
+/* Find a label for a net at a point on the page */
+
+static int label_at(objectptr page, Boolean *used, affine *m, double px, double py)
+{
+    double x, y;
+    int i;
+    labelptr lab;
+
+    for (i = 0; i < page->parts; i++) {
+	if (used[i] || !IS_LABEL(*(page->plist + i))) continue;
+	lab = TOLABEL(page->plist + i);
+	if (lab->pin != LOCAL && lab->pin != GLOBAL) continue;
+	xs_point(m, lab->position.x, lab->position.y, &x, &y);
+	if (fabs(x - px) < 0.7 && fabs(y - py) < 0.7) return i;
+    }
+    return -1;
+}
+
+/* Write an instance that is part of the circuit */
+
+static void write_device(outfile *out, objectptr page, Boolean *used,
+	objinstptr inst, affine *m, char ***models, int *nmodels)
+{
+    symref *ref = find_ref(out, inst);
+    objectptr obj = inst->thisobject;
+    genericptr *gen;
+    attrib *list, *next;
+    oparamptr ops;
+    affine actual;
+    affine size = {ref->scale, 0, 0, 0, ref->scale, 0};
+    record rec;
+    double x, y, px, py, qx, qy, v[2];
+    char *name, *text, *attr = NULL;
+    int i, rot, flip = (inst->scale < 0) ? 1 : 0;
+    Boolean original = (match_param(obj, KEY_SYMBOL) != NULL) ? TRUE : FALSE;
+
+    xs_point(m, inst->position.x, inst->position.y, &x, &y);
+    rot = (int)floor(inst->rotation / 90.0 + 0.5);
+    if (fabs(inst->rotation - 90.0 * rot) > 0.5) out->nrotated++;
+    rot &= 3;
+    if (fabs(fabs(inst->scale) - ref->scale) > 0.001) out->nscaled++;
+
+    memset(&rec, 0, sizeof(record));	/* For instance_point() */
+    rec.v = v;
+    v[0] = x;
+    v[1] = y;
+    rec.rot = rot;
+    rec.flip = flip;
+
+    /* Attributes */
+
+    if (ref->sym != NULL && ref->sym->class != SYM_DEVICE) {
+	name = (char *)malloc(20);
+	sprintf(name, "l%d", ++out->labels);
+	add_attrib(&attr, "name", name);
+	free(name);
+	if (ref->sym->class == SYM_LABEL && ref->sym->npins > 0) {
+	    instance_point(&rec, ref->sym->pin[0].x, ref->sym->pin[0].y, &px, &py);
+	    if ((i = label_at(page, used, m, px, py)) >= 0) {
+		used[i] = TRUE;
+		text = plain_text(TOLABEL(page->plist + i)->string, NULL, FALSE);
+		add_attrib(&attr, "lab", text);
+		free(text);
+	    }
+	}
+    }
+    else {
+	name = instance_name(inst);
+	if (name == NULL) name = new_name(out, inst);
+	add_attrib(&attr, "name", name);
+	free(name);
+
+	list = NULL;
+	if (original) {
+	    text = original_text(inst, KEY_EXTRA);
+	    list = parse_attribs(text);
+	    if (text != NULL) free(text);
+	}
+	for (ops = obj->params; ops != NULL; ops = ops->next) {
+	    char *key = ops->key;
+
+	    if (!strcmp(key, KEY_CLASS) || !strcmp(key, "index") || !strcmp(key, "idx"))
+		continue;
+	    if (!strcmp(key, "xschem_class")) key = KEY_CLASS;
+	    else if (!strcmp(key, "xschem_index")) key = KEY_INDEX;
+	    else if (!strncmp(key, "xschem_", 7)) continue;
+	    if ((ops->type == XC_INT || ops->type == XC_FLOAT) &&
+			!in_text(obj, ops->key)) continue;
+	    if (original) {
+		text = original_text(inst, ops->key);
+		if (!strcmp(key, "savecurrent")) {
+		    if (*text != '\0') add_attrib(&attr, key, "true");
+		    else if (is_true(get_attrib(ref->sym ? ref->sym->templ : NULL, key)))
+			add_attrib(&attr, key, "false");
+		}
+		else if (match_instance_param(inst, ops->key) != NULL ||
+			(ops->type == XC_STRING && *text != '\0' &&
+			strcmp(key, "device_model")))
+		    add_attrib(&attr, key, text);
+	    }
+	    else {
+		text = param_text(inst, find_param(inst, ops->key));
+		add_attrib(&attr, key, text);
+	    }
+	    free(text);
+	}
+
+	/* Text which xschem adds to the netlist for this symbol */
+
+	if (ref->sym != NULL) {
+	    attrib *full = parse_attribs(attr);
+	    text = get_attrib(list, "device_model");
+	    if (text == NULL || *text == '\0')
+		text = get_attrib(ref->sym->global, "device_model");
+	    if (text != NULL) {
+		text = substitute(text, ref->sym, full);
+		add_name(models, nmodels, text);
+		free(text);
+	    }
+	    free_attribs(full);
+	    if (ref->sym->definition != NULL)
+		add_name(models, nmodels, ref->sym->definition);
+	}
+
+	for (next = list; next != NULL; next = next->next) {
+	    if (!strcmp(next->key, "device_model") &&
+			match_instance_param(inst, next->key) != NULL) continue;
+	    if (!strcmp(next->key, "spice_ignore") && is_true(next->value) &&
+			!(inst->style & INST_NONETLIST)) continue;
+	    add_attrib(&attr, next->key, next->value);
+	}
+	if ((inst->style & INST_NONETLIST) &&
+			get_attrib(list, "spice_ignore") == NULL &&
+			!is_true(get_attrib(list, "only_toplevel")) &&
+			(ref->sym == NULL || (ref->sym->format != NULL &&
+			get_attrib(ref->sym->global, "spice_ignore") == NULL)))
+	    add_attrib(&attr, "spice_ignore", "true");
+	free_attribs(list);
+    }
+    write_instance(out, ref->ref, x, y, rot, flip, attr);
+    free(attr);
+
+    /* If a pin is not where it is in xcircuit, add a wire between them */
+
+    actual = place_object(m, inst->position, inst->scale, inst->rotation);
+    psubstitute(inst);
+    for (gen = obj->plist; gen < obj->plist + obj->parts; gen++) {
+	labelptr lab;
+
+	if (!IS_LABEL(*gen)) continue;
+	lab = TOLABEL(gen);
+	if (lab->pin != LOCAL && lab->pin != GLOBAL) continue;
+	xs_point(&actual, lab->position.x, lab->position.y, &px, &py);
+	xs_point(&size, lab->position.x, lab->position.y, &qx, &qy);
+	if (ref->sym != NULL) {
+	    for (i = 0; i < ref->sym->npins; i++)
+		if (to_xc(ref->sym->pin[i].x) == lab->position.x &&
+			to_xc(-ref->sym->pin[i].y) == lab->position.y) break;
+	    if (i == ref->sym->npins) continue;
+	    qx = ref->sym->pin[i].x;
+	    qy = ref->sym->pin[i].y;
+	}
+	instance_point(&rec, qx, qy, &qx, &qy);
+	write_wire(out, px, py, qx, qy, FALSE);
+    }
+}
+
+/* Direction of a port, from when it was read, or else from the pins of the symbol for the schematic */
+
+static char port_direction(objectptr page, xssymbol *sym, char *name)
+{
+    portdir *port;
+    int i;
+
+    for (port = ports; port != NULL; port = port->next)
+	if (port->page == page && !strcmp(port->name, name)) return port->dir;
+    if (sym != NULL)
+	for (i = 0; i < sym->npins; i++)
+	    if (!strcmp(sym->pin[i].name, name)) return sym->pin[i].dir;
+    return 'b';
+}
+
+/* Is this the name of a port?  If the page has no symbol, then anything */
+/* that looks like a port is one.					*/
+
+static Boolean is_port(objectptr page, objectptr symobj, char *name)
+{
+    genericptr *gen;
+    portdir *port;
+    char *pin;
+    Boolean result = FALSE;
+
+    if (symobj == NULL) return TRUE;
+    for (port = ports; port != NULL; port = port->next)
+	if (port->page == page && !strcmp(port->name, name)) return TRUE;
+    for (gen = symobj->plist; gen < symobj->plist + symobj->parts && !result; gen++) {
+	if (!IS_LABEL(*gen) || TOLABEL(gen)->pin != LOCAL) continue;
+	pin = plain_text(TOLABEL(gen)->string, NULL, TRUE);
+	bus_name(pin);
+	if (!strcmp(pin, name)) result = TRUE;
+	free(pin);
+    }
+    return result;
+}
+
+/* Only the first label with the name of a port is a port.  Returns TRUE */
+/* if there was one already.						*/
+
+static Boolean has_port(outfile *out, char *name)
+{
+    int number = out->nports;
+
+    add_name(&out->ports, &out->nports, name);
+    return (number == out->nports) ? TRUE : FALSE;
+}
+
+/* Which side of its position is a label on?  "dy" goes down. */
+
+static void label_side(labelptr lab, affine *m, double *dx, double *dy)
+{
+    affine place = place_object(m, lab->position, 1.0, lab->rotation);
+    double along = (lab->anchor & RIGHT) ? -1 : (lab->anchor & NOTLEFT) ? 0.1 : 1;
+
+    *dx = place.a * along;
+    *dy = -place.d * along;
+}
+
+/* Is this text only a list of global nets? */
+
+static Boolean is_global_list(char *text)
+{
+    while (*text != '\0') {
+	while (isspace(*text)) text++;
+	if (*text == '\0') return TRUE;
+	if (strncasecmp(text, ".global", 7)) return FALSE;
+	while (*text != '\0' && *text != '\n') text++;
+    }
+    return TRUE;
+}
+
+typedef struct {
+    char *text;
+    double x, y;
+    int order, index;
+} codeblock;
+
+static int compare_code(const void *a, const void *b)
+{
+    codeblock *ca = (codeblock *)a, *cb = (codeblock *)b;
+
+    if (ca->order != cb->order) return (ca->order < cb->order) ? -1 : 1;
+    return ca->index - cb->index;
+}
+
+/* Write everything on one page.  "sym" is the original symbol for the	*/
+/* schematic, or NULL.							*/
+
+static void write_page(outfile *out, objinstptr pageinst, affine *m, xssymbol *sym,
+	objectptr symobj)
+{
+    objectptr page = pageinst->thisobject, dot = finddot(), obj;
+    objinstptr inst;
+    labelptr lab;
+    codeblock *code = NULL;
+    affine place;
+    Boolean *used, is_bus;
+    double x, y, x1, y1, dx, dy, (*dots)[2];
+    char *text, *start, *attr, number[20], **models = NULL;
+    int i, j, k, ndots = 0, ncode = 0, nmodels = 0;
+
+    used = (Boolean *)xs_calloc(page->parts + 1, sizeof(Boolean));
+    psubstitute(pageinst);
+
+    for (i = 0; i < page->parts; i++)
+	if (is_temporary(*(page->plist + i))) used[i] = TRUE;
+
+    dots = (double (*)[2])malloc((page->parts + 1) * sizeof(*dots));
+    for (i = 0; i < page->parts; i++) {
+	if (!IS_OBJINST(*(page->plist + i))) continue;
+	inst = TOOBJINST(page->plist + i);
+	if (inst->thisobject != dot) continue;
+	used[i] = TRUE;
+	xs_point(m, inst->position.x, inst->position.y, &dots[ndots][0],
+		&dots[ndots][1]);
+	ndots++;
+    }
+
+    /* Wires */
+
+    for (i = 0; i < page->parts; i++) {
+	polyptr poly;
+
+	if (!IS_POLYGON(*(page->plist + i))) continue;
+	poly = TOPOLY(page->plist + i);
+	if (nonnetwork(poly)) continue;
+	used[i] = TRUE;
+	is_bus = (poly->width > 2.5) ? TRUE : FALSE;
+	for (j = 0; j < poly->number; j++) {
+	    xs_point(m, poly->points[j].x, poly->points[j].y, &x, &y);
+	    if (j > 0) write_split_wire(out, x1, y1, x, y, is_bus, dots, ndots);
+	    x1 = x;
+	    y1 = y;
+	}
+    }
+
+    free(dots);
+
+    /* Devices, and circles for the ports */
+
+    for (i = 0; i < page->parts; i++) {
+	if (used[i] || !IS_OBJINST(*(page->plist + i))) continue;
+	inst = TOOBJINST(page->plist + i);
+	obj = inst->thisobject;
+	if (is_component(obj)) {
+	    used[i] = TRUE;
+	    write_device(out, page, used, inst, m, &models, &nmodels);
+	    psubstitute(pageinst);
+	}
+	else if (!strcmp(bare_name(obj), "circle")) {
+	    place = place_object(m, inst->position, inst->scale, inst->rotation);
+	    xs_point(&place, 0, 0, &x, &y);
+	    xs_point(&place, 16, 0, &x1, &y1);
+	    if ((k = label_at(page, used, m, x1, y1)) < 0 ||
+			TOLABEL(page->plist + k)->pin != LOCAL) continue;
+	    used[i] = used[k] = TRUE;
+	    text = plain_text(TOLABEL(page->plist + k)->string, pageinst, FALSE);
+	    bus_name(text);
+	    if (is_port(page, symobj, text) && !has_port(out, text))
+		write_port(out, port_direction(page, sym, text), x, y, x1 - x,
+			y1 - y, text);
+	    else
+		write_net_name(out, "devices/lab_pin.sym", -1, x, y, x1 - x, y1 - y,
+			text, FALSE);
+	    free(text);
+	}
+	else if (obj->schemtype == TRIVIAL) {
+
+	    /* Pins with the same name are connected through the symbol */
+
+	    place = place_object(m, inst->position, inst->scale, inst->rotation);
+	    for (j = 0; j < obj->parts; j++) {
+		if (!IS_LABEL(*(obj->plist + j)) ||
+			TOLABEL(obj->plist + j)->pin != LOCAL) continue;
+		lab = TOLABEL(obj->plist + j);
+		xs_point(&place, lab->position.x, lab->position.y, &x, &y);
+		for (k = j + 1; k < obj->parts; k++) {
+		    labelptr other = TOLABEL(obj->plist + k);
+
+		    if (!IS_LABEL(*(obj->plist + k)) || other->pin != LOCAL) continue;
+		    if (stringcomp(lab->string, other->string)) continue;
+		    xs_point(&place, other->position.x, other->position.y, &x1, &y1);
+		    write_wire(out, x, y, x1, y1, FALSE);
+		    break;
+		}
+	    }
+	}
+    }
+
+    /* Names of nets.  If the page has a symbol, then one of the labels	*/
+    /* with the name of each pin is the port.				*/
+
+    for (i = 0; i < page->parts; i++) {
+	if (used[i] || !IS_LABEL(*(page->plist + i))) continue;
+	lab = TOLABEL(page->plist + i);
+	if (lab->pin != LOCAL && lab->pin != GLOBAL) continue;
+	used[i] = TRUE;
+	text = plain_text(lab->string, pageinst, FALSE);
+	bus_name(text);
+	xs_point(m, lab->position.x, lab->position.y, &x, &y);
+	label_side(lab, m, &dx, &dy);
+
+	if (symobj != NULL && lab->pin == LOCAL && is_port(page, symobj, text) &&
+			!has_port(out, text))
+	    write_port(out, port_direction(page, sym, text), x, y, dx, dy, text);
+	else if (!(lab->anchor & NOTBOTTOM) || (lab->anchor & TOP))
+	    write_wire_name(out, lab, m, x, y, text,
+			(lab->pin == GLOBAL) ? TRUE : FALSE);
+	else
+	    write_net_name(out, "devices/lab_pin.sym", -1, x, y, dx, dy, text,
+			(lab->pin == GLOBAL) ? TRUE : FALSE);
+	free(text);
+    }
+
+    /* Text for the netlist */
+
+    for (i = 0; i < page->parts; i++) {
+	int order;
+
+	if (used[i] || !IS_LABEL(*(page->plist + i))) continue;
+	lab = TOLABEL(page->plist + i);
+	if (lab->pin != INFO) continue;
+	used[i] = TRUE;
+	text = plain_text(lab->string, pageinst, FALSE);
+	start = spice_text(lab, text, &order);
+	xs_point(m, lab->position.x, lab->position.y, &x, &y);
+	if (start == NULL) {
+	    write_text(out, m, lab, text, 14);
+	    free(text);
+	    continue;
+	}
+	start = header_text(start);
+	for (j = 0; j < nmodels; j++) {
+	    char *model = models[j];
+
+	    model += strspn(model, " \t\n");
+	    k = strlen(start);
+	    if (!strncmp(start, model, k) && strspn(model + k, " \t\n") ==
+			strlen(model + k)) break;
+	}
+
+	/* The lines around a subcircuit are not needed, but the text may */
+	/* also be the definition of another one.			*/
+
+	if ((symobj != NULL && ((!strncasecmp(start, ".subckt", 7) &&
+			strstr(start, "\n.ends") == NULL) ||
+			(!strncasecmp(start, ".ends", 5) && strchr(start, '\n') == NULL)))
+			|| is_global_list(start) || j < nmodels) {
+	    free(start);
+	    free(text);
+	    continue;
+	}
+	code = (codeblock *)realloc(code, (ncode + 1) * sizeof(codeblock));
+	code[ncode].text = start;
+	code[ncode].x = x;
+	code[ncode].y = y;
+	code[ncode].order = (order < 0) ? 100000 - order : order;
+	code[ncode].index = ncode;
+	ncode++;
+	free(text);
+    }
+    if (ncode > 1) qsort(code, ncode, sizeof(codeblock), compare_code);
+    for (i = 0; i < ncode; i++) {
+	attr = NULL;
+	sprintf(number, "s%d", ++out->code);
+	add_attrib(&attr, "name", number);
+	add_attrib(&attr, "only_toplevel", "false");
+	if (code[i].order == 0) add_attrib(&attr, "place", "header");
+	else if (code[i].order > 100000) add_attrib(&attr, "place", "end");
+	add_attrib(&attr, "value", code[i].text);
+	write_instance(out, "devices/code_shown.sym", code[i].x, code[i].y, 0, 0, attr);
+	free(attr);
+	free(code[i].text);
+    }
+    if (code != NULL) free(code);
+
+    /* Everything else */
+
+    for (i = 0; i < page->parts; i++)
+	if (!used[i]) {
+	    write_element(out, *(page->plist + i), m, DEFAULTCOLOR, pageinst);
+	    if (IS_OBJINST(*(page->plist + i))) psubstitute(pageinst);
+	}
+
+    while (nmodels > 0) free(models[--nmodels]);
+    if (models != NULL) free(models);
+    free(used);
+}
+
+/* Write a schematic, with all of its sheets below each other */
+
+static Boolean write_schematic(outfile *out, objectptr page, char *name,
+	xssymbol *sym)
+{
+    affine m = {1, 0, 0, 0, 1, 0};
+    objinstptr pageinst;
+    objectptr sheet;
+    genericptr *gen;
+    char *text;
+    int i, j;
+
+    if ((out->fp = open_file(out, name, ".sch")) == NULL) return FALSE;
+    out->nsheets++;
+    fprintf(out->fp, "v {xschem version=3.4.6 file_version=1.2}\n"
+		"G {}\nK {}\nV {}\nS {}\nE {}\n");
+    out->code = out->labels = 0;
+
+    /* Find all device names in use before making any new ones */
+
+    for (i = -1; i < xobjs.pages; i++) {
+	if (i < 0) sheet = page;
+	else {
+	    if (xobjs.pagelist[i]->pageinst == NULL) continue;
+	    sheet = xobjs.pagelist[i]->pageinst->thisobject;
+	    if (sheet->schemtype != SECONDARY || sheet->symschem != page) continue;
+	}
+	for (gen = sheet->plist; gen < sheet->plist + sheet->parts; gen++)
+	    if (IS_OBJINST(*gen) && (text = instance_name(TOOBJINST(gen))) != NULL) {
+		add_name(&out->names, &out->number, text);
+		free(text);
+	    }
+    }
+
+    j = is_page(page);
+    if (j < 0) return FALSE;
+    write_page(out, xobjs.pagelist[j]->pageinst, &m, sym, page->symschem);
+    m.f = page->bbox.lowerleft.y;
+    for (i = 0; i < xobjs.pages; i++) {
+	if ((pageinst = xobjs.pagelist[i]->pageinst) == NULL) continue;
+	sheet = pageinst->thisobject;
+	if (sheet->schemtype != SECONDARY || sheet->symschem != page) continue;
+	m.c = page->bbox.lowerleft.x - sheet->bbox.lowerleft.x;
+	m.f -= sheet->bbox.lowerleft.y + sheet->bbox.height + 320;
+	m.c = 16 * floor(m.c / 16);
+	m.f = 16 * floor(m.f / 16);
+	write_page(out, pageinst, &m, sym, page->symschem);
+	m.f += sheet->bbox.lowerleft.y;
+    }
+    fclose(out->fp);
+
+    while (out->number > 0) free(out->names[--out->number]);
+    if (out->names != NULL) free(out->names);
+    out->names = NULL;
+    while (out->nports > 0) free(out->ports[--out->nports]);
+    if (out->ports != NULL) free(out->ports);
+    out->ports = NULL;
+    return TRUE;
+}
+
+static void free_symbol(xssymbol *sym)
+{
+    int i;
+
+    free(sym->key);
+    if (sym->ref != NULL) free(sym->ref);
+    if (sym->filename != NULL) free(sym->filename);
+    if (sym->obj != NULL) {
+	reset(sym->obj, DESTROY);
+	free(sym->obj);
+    }
+    free_attribs(sym->global);
+    free_attribs(sym->templ);
+    if (sym->format != NULL) free(sym->format);
+    if (sym->schematic != NULL) free(sym->schematic);
+    if (sym->definition != NULL) free(sym->definition);
+    for (i = 0; i < sym->npins; i++) free(sym->pin[i].name);
+    if (sym->pin != NULL) free(sym->pin);
+    free(sym);
+}
+
+/* Write the schematic on the current page, and those of its subcircuits */
+/* which are not in xschem already.  Returns FALSE if there was an error. */
+
+Boolean exportxschem(char *filename)
+{
+    outfile out;
+    objectptr page = topobject;
+    xssymbol *saved, *sym = NULL;
+    symref *ref;
+    Boolean result;
+    char *path, *name;
+
+    if (is_page(page) < 0) {
+	Wprintf("Only a page can be written as an xschem schematic.");
+	return FALSE;
+    }
+    if (page->schemtype == SECONDARY && page->symschem != NULL) page = page->symschem;
+
+    path = call_tcl("xcircuit::xschem::exportname", filename, NULL);
+    if (path == NULL) return FALSE;
+    memset(&out, 0, sizeof(outfile));
+    out.dir = path;
+    name = strrchr(path, '/');
+    *name++ = '\0';
+
+    saved = symbols;
+    symbols = NULL;
+    comparing = TRUE;
+    free(call_tcl("xcircuit::xschem::startexport", path, NULL));
+
+    /* The symbol for this schematic says which way the ports go */
+
+    if (page->symschem != NULL && match_param(page->symschem, KEY_FILE) != NULL) {
+	char *file = object_param(page->symschem, KEY_FILE);
+	sym = get_symbol(file, out.dir, NULL, NULL);
+	free(file);
+    }
+    else {
+	char *file = (char *)malloc(strlen(name) + 5);
+	char *found;
+
+	sprintf(file, "%s.sym", name);
+	found = call_tcl("xcircuit::xschem::find", file, out.dir);
+	if (found != NULL) {
+	    sym = get_symbol(found, out.dir, NULL, NULL);
+	    free(found);
+	}
+	free(file);
+    }
+
+    result = write_schematic(&out, page, name, sym);
+    while (result) {
+	for (ref = out.refs; ref != NULL; ref = ref->next)
+	    if (ref->write_sch && !ref->written) break;
+	if (ref == NULL) break;
+	ref->written = TRUE;
+	if (ref->obj->symschem != page || strcmp(ref->name, name))
+	    result = write_schematic(&out, ref->obj->symschem, ref->name, ref->sym);
+    }
+
+    comparing = FALSE;
+    path = call_tcl("xcircuit::xschem::endexport", out.dir, NULL);
+    if (path != NULL) {
+	if (result) Fprintf(stdout, "%s\n", path);
+	free(path);
+    }
+    while (symbols != NULL) {
+	sym = symbols;
+	symbols = sym->next;
+	free_symbol(sym);
+    }
+    symbols = saved;
+    while (num_globals > 0) free(all_globals[--num_globals]);
+    if (all_globals != NULL) free(all_globals);
+    all_globals = NULL;
+    while (out.refs != NULL) {
+	ref = out.refs;
+	out.refs = ref->next;
+	free(ref->variant);
+	if (ref->format != NULL) free(ref->format);
+	if (ref->ref != NULL) free(ref->ref);
+	free(ref);
+    }
+
+    if (out.nrotated > 0)
+	Fprintf(stderr, "Warning:  %d item%s turned to the nearest 90 degrees.\n",
+		out.nrotated, (out.nrotated > 1) ? "s were" : " was");
+    if (out.nscaled > 0)
+	Fprintf(stderr, "Warning:  %d xschem symbol%s drawn at the original size.\n",
+		out.nscaled, (out.nscaled > 1) ? "s were" : " was");
+    if (out.nimages > 0)
+	Fprintf(stderr, "Warning:  Left out %d gradient%s or rotated image%s.\n",
+		out.nimages, (out.nimages > 1) ? "s" : "", (out.nimages > 1) ? "s" : "");
+    if (result)
+	Wprintf("Wrote xschem schematic %s.sch, with %d subcircuit%s and %d symbol%s.",
+		name, out.nsheets - 1, (out.nsheets == 2) ? "" : "s",
+		out.nsymbols, (out.nsymbols == 1) ? "" : "s");
+    else
+	Wprintf("Could not write xschem schematic %s.sch", name);
+    free(out.dir);
     return result;
 }
 

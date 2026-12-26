@@ -64,7 +64,7 @@ proc xcircuit::sim::makewindow {} {
 
    frame .ngspice.top
    text .ngspice.top.text -width 90 -height 24 -wrap none -font {Courier 11} \
-	-bg white -fg black -state disabled \
+	-fg black -state disabled \
 	-yscrollcommand {.ngspice.top.vscroll set}
    scrollbar .ngspice.top.vscroll -command {.ngspice.top.text yview}
    pack .ngspice.top.vscroll -side right -fill y
@@ -74,7 +74,7 @@ proc xcircuit::sim::makewindow {} {
 
    frame .ngspice.bottom
    label .ngspice.bottom.prompt -text "ngspice ->"
-   entry .ngspice.bottom.entry -bg white -font {Courier 11}
+   entry .ngspice.bottom.entry -font {Courier 11}
    button .ngspice.bottom.stop -text "Stop" -command {xcircuit::simstop}
    button .ngspice.bottom.clear -text "Clear" -command \
 	{xcircuit::sim::clearwindow}

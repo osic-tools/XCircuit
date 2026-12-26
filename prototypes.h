@@ -269,6 +269,7 @@ extern Boolean importspicefile(char *);
 /* from xschem.c */
 
 extern Boolean importxschem(char *);
+extern Boolean exportxschem(char *);
 extern void go_to_blank_page(int);
 
 /* from tclxcircuit.c */
